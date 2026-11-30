@@ -396,7 +396,15 @@ function Invoke-GISnapshotCleanup {
     [pscustomobject]@{ Ran = $true; Reason = $gate.Reason; Mode = $life.Mode; Removed = $removedNames; Chain = $life.Chain; Attention = @($attention); Message = $msg }
 }
 
-#----- Lane 3 decisions: fix forward or redo -----
+#----- Lane 3 decisions: retry, fix forward or redo -----
+
+function Get-GITestRetryStage {
+    # Retry of a TestFailed run: TestPush again when the test pool was pushed back to production, else Validate only.
+    param([Parameter(Mandatory)] $Run)
+    $tf = Get-GIRunProp $Run 'testFailed'
+    if ($tf -and [bool](Get-GIObjProp $tf 'pushedBack' $false)) { return 'TestPush' }
+    return 'Validate'
+}
 
 function Resolve-GITestFailedRun {
     # The run a fix forward or redo follows: it must have failed on the test pool and not be resolved yet.

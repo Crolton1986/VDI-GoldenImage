@@ -559,10 +559,16 @@ function Invoke-GIApiRetry {
     $runId = [string]$Req.Args['run']
     if (-not (Test-GIRunId $runId) -or -not (Test-Path -LiteralPath (Get-GIRunPath $img.Config $runId))) { return (New-GIApiError 404 'Run not found') }
     $run = Get-GIRun -Config $img.Config -RunId $runId
-    if ($run.status -ne 'Failed') { return (New-GIApiError 409 "Run $runId is $($run.status), not failed.") }
+    if ($run.status -notin 'Failed', 'TestFailed') { return (New-GIApiError 409 "Run $runId is $($run.status), not failed.") }
+    if ($run.status -eq 'TestFailed') {
+        $tf = Get-GIRunProp $run 'testFailed'
+        if ($tf -and (Get-GIObjProp $tf 'resolution' $null)) { return (New-GIApiError 409 "Run $runId was already followed up by run $((Get-GIObjProp $tf 'resolution' $null).runId).") }
+    }
     if (Test-GIImageBusy -ImageConfig $img.Config) { return (New-GIApiError 409 'A run is already active for this image.') }
     $stage = [string]$run.currentStage; if (-not $stage) { $stage = 'Preflight' }
-    $step = [string](Get-GIBodyValue $Req.Body 'step' '')
+    # A test failure retries validation (with TestPush first when the test pool was moved back to production)
+    if ($run.status -eq 'TestFailed') { $stage = Get-GITestRetryStage -Run $run }
+    $step = if ($run.status -eq 'TestFailed') { '' } else { [string](Get-GIBodyValue $Req.Body 'step' '') }
     $p = @{ Config = $img.Config; Action = 'FromStage'; Stage = $stage; RunId = $runId; RequestedBy = $Req.User }
     if ($step) { $p.Step = $step }
     if ([bool](Get-GIBodyValue $Req.Body 'forceReinstall' $false)) { $p.ForceReinstall = $true }
