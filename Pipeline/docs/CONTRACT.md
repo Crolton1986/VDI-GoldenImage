@@ -17,7 +17,7 @@ Pipeline/
   src/Report.ps1           # HTML report + email
   src/Rest.ps1             # Horizon + App Volumes REST sessions
   src/Snapshot.ps1         # snapshot creation + retention rules
-  src/SnapshotState.ps1    # lifecycle: state roles, naming, drift, revert on failure, lane 3/4, cleanup
+  src/SnapshotState.ps1    # lifecycle: state roles, revert on failure, lane 3/4, cleanup
   src/Stages.ps1           # stage implementations
   src/Approval.ps1         # approval/promotion/rollback
   state/<RunId>.json       # one file per run
@@ -60,11 +60,10 @@ Writes are atomic: write `<file>.tmp` then `Move-Item -Force` over the target.
     "Promote":   { "status": "Pending", ... },
     "PostCheck": { "status": "Pending", ... }
   },
-  "startSnapshot": { "id": "VirtualMachineSnapshot-snapshot-123", "name": "W11-GI-01_2026-10_sealed" },
-  "drift": null,
+  "startSnapshot": { "id": "VirtualMachineSnapshot-snapshot-123", "name": "Baseline 26.11.01.2010" },
   "snapshot": {
     "id": "VirtualMachineSnapshot-snapshot-124",
-    "name": "W11-GI-01_2026-11_sealed",
+    "name": "Baseline 26.11.24.2130",
     "createdAt": "...",
     "manifest": { "VmTools": "12.5.0", "Horizon": "2512.0.0", "AppVolumes": "4.17.0", "FSLogix": "2.9.8884", "MsTeams": "25.1.0" }
   },
@@ -100,7 +99,7 @@ Writes are atomic: write `<file>.tmp` then `Move-Item -Force` over the target.
 ### `state/lastKnownGood.json`
 
 ```json
-{ "goldenVm": "W11-GI-01", "snapshotId": "...", "snapshotName": "W11-GI-01_2026-11_sealed", "runId": "...", "promotedAt": "..." }
+{ "goldenVm": "W11-GI-01", "snapshotId": "...", "snapshotName": "Baseline 26.11.24.2130", "runId": "...", "promotedAt": "..." }
 ```
 
 Still written on promotion. `Get-GILastKnownGood` now reads the `prod` role from `snapshots.json` (and `promotedAt` from this file).
@@ -110,8 +109,8 @@ Still written on promotion. `Get-GILastKnownGood` now reads the `prod` role from
 ```json
 {
   "schemaVersion": 1,
-  "prod":     { "id": "...", "name": "W11-GI-01_2026-11_sealed", "runId": "20261124-213005" },
-  "rollback": { "id": "...", "name": "W11-GI-01_2026-10_sealed", "runId": null },
+  "prod":     { "id": "...", "name": "Baseline 26.11.24.2130", "runId": "20261124-213005" },
+  "rollback": { "id": "...", "name": "Baseline 26.11.01.2010", "runId": null },
   "testing":  null,
   "rolledBack": [ { "id": "...", "name": "...", "runId": "...", "at": "..." } ],
   "abandoned":  [ { "id": "...", "name": "...", "runId": "..." } ],
@@ -126,7 +125,7 @@ Still written on promotion. `Get-GILastKnownGood` now reads the `prod` role from
 - Production rollback: old `prod` appended to `rolledBack`, `prod` = the snapshot rolled back to, `rollback` = null.
 - Cleanup clears `cleanupDue` after a clean Prune or a ReportOnly pass, and drops removed names from `abandoned`.
 - First read on an image without the file: `prod` from `lastKnownGood.json`, `seedRollback` = true; the next lifecycle pass sets
-  `rollback` to the nearest sealed or legacy Baseline above prod, skipping `pre-maint-*` and drift snapshots, never the root.
+  `rollback` to the nearest Baseline above prod, skipping `pre-maint-*` and drift snapshots, never the root.
 - Run statuses add `TestFailed` (Validate failed; test pool pushed back; `run.testFailed = { at, testPool, resolution }`,
   `resolution = { action: FixForward|Redo, runId, at }` once followed up). Runs also carry `revertedOnFailure` (lane 2).
 
@@ -407,25 +406,24 @@ Background steps run as `pwsh -NoProfile -File Pipeline/Invoke-GISetupStep.ps1 -
 ## Maintain sub-steps
 
 `run.stages.Maintain.steps` is rebuilt at the start of every Maintain attempt from the config:
-`DriftCheck, RevertToStart, PowerOn, CopyScript, CopyInstallers, StartWatcher, EnableUpdates, WindowsUpdate, Pkg:<Action>..., Reboot, Manifest, CollectGuestLogs, CleanupGuest, Finalize, PowerOff`.
+`RevertToStart, PowerOn, CopyScript, CopyInstallers, StartWatcher, EnableUpdates, WindowsUpdate, Pkg:<Action>..., Reboot, Manifest, CollectGuestLogs, CleanupGuest, Finalize, PowerOff`.
 
 **Run options** (`run.options`, set when the run is queued: `Invoke-GIPipeline.ps1 -StartSnapshot <name> -ForceReinstall -FixForwardFrom <runId>`, or the Advanced options of the Start run dialog):
-`DriftCheck` reads vCenter events (VmPoweredOnEvent, VmReconfiguredEvent, VmGuestRebootEvent, VmResettingEvent) on the VM after
-max(current snapshot created, last revert). Any, or unreadable events, take `<VM>_<yyyy-MM-dd>_drift` and set `run.drift = { id, name, after, reason }`.
-`RevertToStart` always applies: it goes to `startSnapshot` (exact name or id) when given, else the drift snapshot, else the `prod` role, else stays
-on the current snapshot. `fixForwardFrom` (set by `-FixForwardFrom` / the Fix forward button) starts on that run's snapshot and names the seal
-`<parent>.N`. `forceReinstall` adds `-Force` to every `Pkg:*` guest action, so the guest script reinstalls even when the installed version is current. `run.startSnapshot` ({ id, name }) is the snapshot the run started from (set by Preflight, updated by `RevertToStart`).
+`RevertToStart` always applies: it reverts the powered-off VM to `startSnapshot` (exact name or id) when given, else to
+its current snapshot, which discards changes not in a snapshot. A Redo run gets `startSnapshot` = the `prod` role.
+`fixForwardFrom` (set by `-FixForwardFrom` / the Fix forward button) starts on that run's snapshot and notes it in the
+new snapshot's description. `forceReinstall` adds `-Force` to every `Pkg:*` guest action, so the guest script reinstalls even when the installed version is current. `run.startSnapshot` ({ id, name }) is the snapshot the run started from (set by Preflight, updated by `RevertToStart`).
 EnableUpdates, WindowsUpdate and Pkg:* run inside the guest watcher (next section); the host mirrors them.
-Steps that don't apply are `Skipped` with the reason as message. `resumable` steps (DriftCheck, RevertToStart, EnableUpdates,
+Steps that don't apply are `Skipped` with the reason as message. `resumable` steps (RevertToStart, EnableUpdates,
 WindowsUpdate, Pkg:*) that succeeded before the resume point keep their result on a retry and aren't run again;
 all other steps run on every attempt. Resume happens when the previous attempt left a step Failed or Running, or
 when `-FromStep` is given. A snapshot revert task on the VM (vCenter event `VirtualMachine.revertToSnapshot` or
 `revertToCurrentSnapshot`) since the earliest recorded step start forces a full restart.
 
 On a failed step (not CollectGuestLogs/CleanupGuest) once the VM was powered on: guest logs are collected, then with
-`GoldenImage.RevertOnFailure` (default `$true`) `Invoke-GIMaintainFailureRecovery` shuts the guest down (5 minutes,
+`GoldenImage.RevertOnFailure` (default `$false`: the VM is left for Retry) `Invoke-GIMaintainFailureRecovery` shuts the guest down (5 minutes,
 `GoldenImage.FailureShutdownTimeoutMin`), powers off hard if needed and reverts to `run.startSnapshot`, setting
-`run.revertedOnFailure`. The next attempt sees the flag and restarts from DriftCheck.
+`run.revertedOnFailure`. The next attempt sees the flag and restarts from RevertToStart.
 
 - `Initialize-GIMaintainSteps -Config -Run -Plan [-ResumeFrom]` returns the step work resumes at ('' when fresh).
 - `Set-GIStep -Config -Run -Id [-Status] [-Message]` updates one step and mirrors it into `run.progress`.
@@ -438,9 +436,8 @@ On a failed step (not CollectGuestLogs/CleanupGuest) once the VM was powered on:
 
 | Function | Behavior |
 |---|---|
-| `New-GISealedSnapshotName -Image [-Existing] [-FixForwardOf] [-Kind Sealed\|Drift] [-At]` | `<image>_<yyyy-MM>_sealed`, `-2`.. on collision, `<parent>.N` for fix forward, `<image>_<yyyy-MM-dd>_drift` |
+| `New-GISnapshotName -Prefix [-Existing] [-At]` | `<prefix> yy.MM.dd.HHmm`, `-2`.. when taken |
 | `Format-GISnapshotDescription -RunId [-Kbs] [-Manifest] [-Note]` | `Run <id>. KBs: <list or none>. Manifest: <json>`, max 4000 chars |
-| `Get-GIVmDrift -VM` | `{ Drift, Snapshot, Events, Error }` |
 | `Invoke-GIMaintainFailureRecovery -Config -Run -VM` | Lane 2; never throws, returns a message |
 | `Invoke-GITestPoolRevert -Config -Run` | Lane 3; pushes the test pool to `prod` with FORCE_LOGOFF and waits |
 | `Resolve-GITestFailedRun`, `Initialize-GIFollowUpRun -Config -Run -FromRunId -Action FixForward\|Redo` | Lane 3 follow-ups |
@@ -453,7 +450,7 @@ keeps the root, unmanaged names, anything in `-Keep`, pending pushes and (Protec
 snapshot is `Remove`. `Get-GISnapshotKeepMap -State -InUseNames [-Run]` builds `-Keep` from pool usage, the roles and the run.
 
 - `StartWatcher` (not resumable): new attemptId per Maintain attempt (stored in `data.watcher.attemptId`);
-  `-ResetSteps` when Maintain starts fresh or restarts from DriftCheck; then `Start-GIGuestWatcher`. Skipped with
+  `-ResetSteps` when Maintain starts fresh or restarts from RevertToStart; then `Start-GIGuestWatcher`. Skipped with
   "No guest steps" when the plan is empty.
 - The EnableUpdates / WindowsUpdate / Pkg:* blocks become one `Wait-GIGuestWatcher` call. `ctx.data.windowsUpdate`
   comes from the WU step's `data.passes`; `ctx.data.actions` as before.

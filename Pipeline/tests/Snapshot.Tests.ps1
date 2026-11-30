@@ -71,23 +71,13 @@ Describe 'Get-GISnapshotPruneCandidates' {
     }
 }
 
-Describe 'New-GISealedSnapshotName' {
-    It 'names a seal image_yyyy-MM_sealed' {
-        New-GISealedSnapshotName -Image 'W11-JWTest' -At ([datetime]'2026-11-30 08:47') | Should -Be 'W11-JWTest_2026-11_sealed'
+Describe 'New-GISnapshotName' {
+    It 'names a snapshot <prefix> yy.MM.dd.HHmm' {
+        New-GISnapshotName -Prefix 'Baseline' -At ([datetime]'2026-11-30 14:05') | Should -Be 'Baseline 26.11.30.1405'
     }
-    It 'adds -2, -3 for another seal in the same month' {
-        New-GISealedSnapshotName -Image 'W11' -At ([datetime]'2026-11-30') -Existing @('W11_2026-11_sealed') | Should -Be 'W11_2026-11_sealed-2'
-        New-GISealedSnapshotName -Image 'W11' -At ([datetime]'2026-11-30') -Existing @('W11_2026-11_sealed', 'W11_2026-11_sealed-2') | Should -Be 'W11_2026-11_sealed-3'
-    }
-    It 'names a fix forward N.1 under its parent, then N.2' {
-        New-GISealedSnapshotName -Image 'W11' -FixForwardOf 'W11_2026-11_sealed' | Should -Be 'W11_2026-11_sealed.1'
-        New-GISealedSnapshotName -Image 'W11' -FixForwardOf 'W11_2026-11_sealed.1' -Existing @('W11_2026-11_sealed.1') | Should -Be 'W11_2026-11_sealed.2'
-    }
-    It 'names a drift snapshot by day' {
-        New-GISealedSnapshotName -Image 'W11' -Kind Drift -At ([datetime]'2026-11-30') | Should -Be 'W11_2026-11-30_drift'
-    }
-    It 'replaces characters vCenter names should not carry' {
-        New-GISealedSnapshotName -Image 'W11 GI/01' -At ([datetime]'2026-11-01') | Should -Be 'W11-GI-01_2026-11_sealed'
+    It 'adds -2, -3 when that name is already on the VM' {
+        New-GISnapshotName -Prefix 'Baseline' -At ([datetime]'2026-11-30 14:05') -Existing @('Baseline 26.11.30.1405') | Should -Be 'Baseline 26.11.30.1405-2'
+        New-GISnapshotName -Prefix 'Baseline' -At ([datetime]'2026-11-30 14:05') -Existing @('Baseline 26.11.30.1405', 'Baseline 26.11.30.1405-2') | Should -Be 'Baseline 26.11.30.1405-3'
     }
 }
 

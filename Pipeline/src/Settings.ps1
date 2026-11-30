@@ -64,8 +64,8 @@ $script:GISettingsSchema = [ordered]@{
             @{ Key = 'CopyScript'; Label = 'Copy script into guest before each run'; Type = 'bool'; Default = $true }
             @{ Key = 'FinalizeAction'; Label = 'Finalize action'; Type = 'enum'; Values = @('Finalize', 'FinalizeFast'); Required = $true }
             @{ Key = 'PowerOffTimeoutMin'; Label = 'Power-off timeout (min)'; Type = 'int'; Min = 5; Max = 600; Required = $true }
-            @{ Key = 'RevertOnFailure'; Label = 'Revert when Maintain fails'; Type = 'bool'; Default = $true
-               Help = 'After a failure before the snapshot: collect guest logs, power off and revert to the start snapshot. Off leaves the VM as it is for inspection, and a retry resumes at the failed step.' }
+            @{ Key = 'RevertOnFailure'; Label = 'Revert at once when Maintain fails'; Type = 'bool'; Default = $false
+               Help = 'Off (default): the VM is left as it failed, so Retry resumes at the failed step, and a new run reverts to its start snapshot first. On: guest logs are collected, then the VM is powered off and reverted right away; Retry starts Maintain over.' }
         )
     }
     Packages = @{
@@ -150,8 +150,8 @@ $script:GISettingsSchema = [ordered]@{
                Help = 'HH:mm, server time. Cleanup only runs inside the window, after every pool finished its push: a merge during a push slows both and can fail the push.' }
             @{ Key = 'CleanupWindow.End'; Label = 'Cleanup window end'; Type = 'string'; Default = '05:00'; Pattern = '^([01][0-9]|2[0-3]):[0-5][0-9]$'
                Help = 'HH:mm. A window can cross midnight, e.g. 22:00 to 04:00.' }
-            @{ Key = 'NamePrefix'; Label = 'Legacy snapshot name prefix'; Type = 'string'; Default = 'Baseline'; Pattern = '^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$'
-               Help = "Earlier versions named snapshots '<prefix> yy.MM.dd.HHmm'. Those are managed by cleanup too. New snapshots are named '<VM>_<yyyy-MM>_sealed'." }
+            @{ Key = 'NamePrefix'; Label = 'Snapshot name prefix'; Type = 'string'; Default = 'Baseline'; Pattern = '^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$'
+               Help = "New snapshots are named '<prefix> yy.MM.dd.HHmm', e.g. 'Baseline 26.11.30.1405'. Existing snapshots with this prefix are managed by cleanup." }
             @{ Key = 'MaxChainDepth'; Label = 'Maximum chain depth'; Type = 'int'; Min = 2; Max = 31; Required = $true }
             @{ Key = 'Prune'; Label = 'Delete old snapshots'; Type = 'bool'; Warning = 'When off, retention only reports what it would delete. When on, old snapshots are removed and disks consolidated.' }
             @{ Key = 'ProtectAncestors'; Label = 'Protect ancestors of pending pushes'; Type = 'bool'; Confirm = $true
