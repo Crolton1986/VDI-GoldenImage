@@ -4,14 +4,19 @@
 .DESCRIPTION
   -Stage All        new run: Preflight, Maintain, Snapshot, TestPush, Validate, then the approval gate
   -Stage <name>     re-run one stage of an existing run (-RunId, default: newest run)
-  -Stage PostCheck  check production after the maintenance window (schedule this; safe to run repeatedly)
-  -Stage Rollback   push the last-known-good snapshot (or -SnapshotName) to -PoolName
+  -Stage PostCheck  check production after the maintenance window (schedule this; safe to run repeatedly). Also runs the
+                    snapshot cleanup when it is due and the time is inside Snapshots.CleanupWindow.
+  -Stage Cleanup    snapshot cleanup only (lane 5); -Force runs it outside the window and when nothing is due
+  -Stage Rollback   without -PoolName: every production pool back to the rollback snapshot N-1 (or -SnapshotName), and the
+                    snapshot production leaves is tagged rolled back and kept. With -PoolName: that pool only
   -Stage Status     print the newest runs
   -FromStage <name> continue an existing run (-RunId) from that stage through Validate
   -FromStep <id>    with -FromStage Maintain or -Stage Maintain: resume Maintain at that sub-step (e.g. Pkg:Horizon;
-                    SafetySnapshot restarts it). Without it, a failed Maintain resumes at its first unfinished step.
-  -StartSnapshot <name>  with -Stage All: revert the powered-off golden VM to this snapshot before Maintain starts
-  -SkipSafetySnapshot    with -Stage All: no pre-maint snapshot; the snapshot the run starts from is the revert point
+                    DriftCheck restarts it). Only useful with GoldenImage.RevertOnFailure off: by default a failed
+                    Maintain reverts the golden VM to its start snapshot, so the next attempt starts over.
+  -StartSnapshot <name>  with -Stage All: start from this snapshot instead of the production snapshot
+  -FixForwardFrom <run>  with -Stage All: the run failed on the test pool; start on its snapshot N and seal N.1
+  -RedoFrom <run>        with -Stage All: the run failed on the test pool; abandon its snapshot and start over from production
   -ForceReinstall        reinstall the selected packages even when the installed version is current (passes -Force to the guest script)
   -FromRequest      run the request queued by the dashboard (state/<imageId>/run-request.json); used by the VDI-GI-Runner task
   -ImageId <id>     the golden image to work on. Without it: one image = that image; several images = All, PostCheck, Status
@@ -32,7 +37,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Preflight', 'Maintain', 'Snapshot', 'TestPush', 'Validate', 'PostCheck', 'Rollback', 'Status')]
+    [ValidateSet('All', 'Preflight', 'Maintain', 'Snapshot', 'TestPush', 'Validate', 'PostCheck', 'Cleanup', 'Rollback', 'Status')]
     [string] $Stage = 'All',
     [ValidatePattern('^\d{8}-\d{6}$')] [string] $RunId,
     [string] $ConfigPath,
@@ -43,8 +48,10 @@ param(
     [ValidatePattern('^[A-Za-z]+(:[A-Za-z]+)?$')] [string] $FromStep,
     [switch] $FromRequest,
     [ValidatePattern('^[\w .:()+-]{1,80}$')] [string] $StartSnapshot,
-    [switch] $SkipSafetySnapshot,
     [switch] $ForceReinstall,
+    [ValidatePattern('^\d{8}-\d{6}$')] [string] $FixForwardFrom,
+    [ValidatePattern('^\d{8}-\d{6}$')] [string] $RedoFrom,
+    [switch] $Force,
     [ValidatePattern('^[a-z0-9][a-z0-9-]*$')] [string] $ImageId
 )
 $ErrorActionPreference = 'Stop'
@@ -56,7 +63,7 @@ $images = @(Get-GIImageEntries -Config $rootConfig)
 if (-not $ImageId) {
     if ($images.Count -eq 1) { $ImageId = $images[0].Id }
     elseif ($images.Count -eq 0) { throw 'No golden images are configured.' }
-    elseif ($Stage -in 'All', 'PostCheck', 'Status' -or $FromRequest) {
+    elseif ($Stage -in 'All', 'PostCheck', 'Cleanup', 'Status' -or $FromRequest) {
         # Several images: run each in turn in its own process so locks and state stay per image
         $worst = 0
         foreach ($img in $images) {
@@ -108,16 +115,20 @@ if ($FromRequest) {
         'FromStage' { $FromStage = $req.stage; $RunId = $req.runId; if ($req.PSObject.Properties['step'] -and $req.step) { $FromStep = [string]$req.step } }
         'Stage'     { $Stage = $req.stage; $RunId = $req.runId; if ($req.PSObject.Properties['step'] -and $req.step) { $FromStep = [string]$req.step } }
         'PostCheck' { $Stage = 'PostCheck' }
-        'Rollback'  { $Stage = 'Rollback'; $PoolName = $req.pool; $SnapshotName = $req.snapshotName; $ForceLogoff = [bool]$req.forceLogoff }
+        'Rollback'  { $Stage = 'Rollback'; $PoolName = [string]$req.pool; $SnapshotName = $req.snapshotName; $ForceLogoff = [bool]$req.forceLogoff }
     }
     $lockStage = if ($FromStage) { "From$FromStage" } else { $Stage }
     if ($req.PSObject.Properties['startSnapshot'] -and $req.startSnapshot) { $StartSnapshot = [string]$req.startSnapshot }
-    if ($req.PSObject.Properties['skipSafetySnapshot'] -and $req.skipSafetySnapshot) { $SkipSafetySnapshot = $true }
+    if ($req.PSObject.Properties['fixForwardFrom'] -and $req.fixForwardFrom) { $FixForwardFrom = [string]$req.fixForwardFrom }
+    if ($req.PSObject.Properties['redoFrom'] -and $req.redoFrom) { $RedoFrom = [string]$req.redoFrom }
     if ($req.PSObject.Properties['forceReinstall'] -and $req.forceReinstall) { $ForceReinstall = $true }
     Set-GIPipelineLockInfo -Config $config -Stage $lockStage -RunId $RunId -RequestedBy $requestedBy
     Write-Host "Running queued request $($req.id): $($req.action) from $requestedBy"
 }
 if ($FromStage -and -not $RunId) { Exit-GIPipelineLock -Config $config; throw '-FromStage needs -RunId.' }
+if (($FixForwardFrom -or $RedoFrom) -and ($Stage -ne 'All' -or $FromStage)) { Exit-GIPipelineLock -Config $config; throw '-FixForwardFrom and -RedoFrom start a new run: use them with -Stage All.' }
+if ($FixForwardFrom -and $RedoFrom) { Exit-GIPipelineLock -Config $config; throw 'Pick one of -FixForwardFrom and -RedoFrom.' }
+if ($FixForwardFrom -and $StartSnapshot) { Exit-GIPipelineLock -Config $config; throw '-FixForwardFrom starts on that run''s snapshot; leave out -StartSnapshot.' }
 if ($FromStep -and -not ($FromStage -eq 'Maintain' -or (-not $FromStage -and $Stage -eq 'Maintain'))) {
     Exit-GIPipelineLock -Config $config; throw '-FromStep only works with -FromStage Maintain or -Stage Maintain.'
 }
@@ -133,10 +144,16 @@ $run = $null
 $exit = 0
 try {
     if ($Stage -eq 'Rollback') {
-        if (-not $PoolName) { throw '-PoolName is required for Rollback.' }
         Connect-GIServices -Config $config -SkipAppVolumes
-        $r = Invoke-GIRollback -Config $config -PoolName $PoolName -SnapshotName $SnapshotName -ForceLogoff:$ForceLogoff -RunId $RunId
+        $r = if ($PoolName) { Invoke-GIRollback -Config $config -PoolName $PoolName -SnapshotName $SnapshotName -ForceLogoff:$ForceLogoff -RunId $RunId }
+             else { Invoke-GIRollbackProduction -Config $config -SnapshotName $SnapshotName -ForceLogoff:$ForceLogoff -RunId $RunId }
         $r | Format-List | Out-Host
+    }
+    elseif ($Stage -eq 'Cleanup') {
+        Connect-GIServices -Config $config -SkipAppVolumes
+        $c = Invoke-GISnapshotCleanup -Config $config -Force:$Force
+        Write-Host $(if ($c.Ran) { $c.Message } else { "Snapshot cleanup not run: $($c.Reason)" })
+        if ($c.Ran -and @($c.Attention).Count) { $exit = 1 }
     }
     elseif ($Stage -eq 'PostCheck') {
         # Check every Scheduled run (normally one); PostCheck sends its own reports
@@ -150,6 +167,12 @@ try {
                 if (-not (Invoke-GIStagePostCheck -Config $config -Run $r)) { $exit = 3 }
             }
         }
+        # The hourly PostCheck task also carries the off-hours snapshot cleanup (lane 5)
+        if ((Get-GISnapshotState -Config $config).cleanupDue) {
+            if (-not $scheduled) { Connect-GIServices -Config $config -SkipAppVolumes }
+            $c = Invoke-GISnapshotCleanup -Config $config
+            Write-Host $(if ($c.Ran) { $c.Message } else { "Snapshot cleanup not run yet: $($c.Reason)" })
+        }
     }
     else {
         $all = @('Preflight', 'Maintain', 'Snapshot', 'TestPush', 'Validate')
@@ -157,13 +180,14 @@ try {
                   elseif ($Stage -eq 'All') { $all }
                   else { @($Stage) }
         $run = if ($Stage -eq 'All' -and -not $FromStage) { New-GIRun -Config $config } else { Resolve-Run }
-        if ($run.status -in 'Scheduled', 'Completed', 'RolledBack') { throw "Run $($run.runId) is $($run.status); start a new run instead." }
+        if ($run.status -in 'Scheduled', 'Completed', 'RolledBack', 'TestFailed') { throw "Run $($run.runId) is $($run.status); start a new run instead$(if ($run.status -eq 'TestFailed') { ' (fix forward or redo)' })." }
         $run.goldenVm = $config.GoldenImage.VmName
         $optArgs = @{ Config = $config; Run = $run }
         if ($StartSnapshot) { $optArgs.StartSnapshot = $StartSnapshot }
-        if ($SkipSafetySnapshot) { $optArgs.SkipSafetySnapshot = $true }
         if ($ForceReinstall) { $optArgs.ForceReinstall = $true }
         if ($optArgs.Count -gt 2) { Set-GIRunOptions @optArgs }
+        if ($FixForwardFrom) { Initialize-GIFollowUpRun -Config $config -Run $run -FromRunId $FixForwardFrom -Action FixForward }
+        if ($RedoFrom) { Initialize-GIFollowUpRun -Config $config -Run $run -FromRunId $RedoFrom -Action Redo }
         Update-GIPipelineLock -Config $config -RunId $run.runId
         Remove-Item -LiteralPath (Get-GIStopFlagPath -Config $config -RunId $run.runId) -Force -ErrorAction SilentlyContinue
         Write-GILog -Config $config -RunId $run.runId -Message "Pipeline $lockStage started by $requestedBy (stages: $($stages -join ', '))"
@@ -181,7 +205,7 @@ try {
 } catch {
     $exit = 1
     # Failures outside a stage (e.g. connecting to vCenter) still mark the run failed
-    if ($run -and $run.status -notin 'Failed', 'Rejected', 'Completed', 'RolledBack') {
+    if ($run -and $run.status -notin 'Failed', 'Rejected', 'Completed', 'RolledBack', 'TestFailed') {
         $run.status = 'Failed'
         $run.error = $_.Exception.Message
         Save-GIRun -Config $config -Run $run

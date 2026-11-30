@@ -73,7 +73,7 @@ function Get-GIConfig {
     # Old single-image shape: the per-image blocks are required at the top level. With a GoldenImages list they are validated per image.
     $multi = $config.ContainsKey('GoldenImages') -and $null -ne $config['GoldenImages']
     if (-not $multi) {
-        $required += @('GoldenImage.VmName', 'Pools.Test.Name', 'Pools.Production', 'Snapshots.Keep', 'Promotion.MaintenanceWindow')
+        $required += @('GoldenImage.VmName', 'Pools.Test.Name', 'Pools.Production', 'Snapshots', 'Promotion.MaintenanceWindow')
     }
     $missing = foreach ($key in $required) {
         $node = $config

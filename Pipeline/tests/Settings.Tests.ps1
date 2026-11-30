@@ -64,14 +64,14 @@ Describe 'Merge-GIHashtable / Get-GIConfig overlay' {
 
 Describe 'ConvertFrom-GISettingsForm' {
     It 'reports an int parse error' {
-        $r = ConvertFrom-GISettingsForm -Section Snapshots -Form @{ Keep = 'abc'; MaxChainDepth = '10' }
-        $r.Errors.Keep | Should -BeLike '*whole number*'
+        $r = ConvertFrom-GISettingsForm -Section Snapshots -Form @{ ConsolidateTimeoutMin = 'abc'; MaxChainDepth = '10' }
+        $r.Errors.ConsolidateTimeoutMin | Should -BeLike '*whole number*'
         $r.Values.MaxChainDepth | Should -Be 10
-        $r.Values.Keep | Should -BeNullOrEmpty
+        $r.Values.ConsolidateTimeoutMin | Should -BeNullOrEmpty
     }
 
     It 'treats an absent checkbox as false and a present one as true' {
-        $r = ConvertFrom-GISettingsForm -Section Snapshots -Form @{ Keep = '3'; MaxChainDepth = '10'; Prune = 'on' }
+        $r = ConvertFrom-GISettingsForm -Section Snapshots -Form @{ ConsolidateTimeoutMin = '30'; MaxChainDepth = '10'; Prune = 'on' }
         $r.Values.Prune | Should -BeTrue
         $r.Values.ProtectAncestors | Should -BeFalse
     }
@@ -145,8 +145,8 @@ Describe 'Test-GISettingsSection' {
         (Test-GISettingsSection -Section vCenter -Values @{ Server = ' ' }).Server | Should -Be 'Required.'
     }
     It 'flags int range' {
-        $e = Test-GISettingsSection -Section Snapshots -Values @{ Keep = 0; MaxChainDepth = 40; Prune = $false; ProtectAncestors = $true }
-        $e.Keep | Should -BeLike 'Must be between 1 and 50*'
+        $e = Test-GISettingsSection -Section Snapshots -Values @{ ConsolidateTimeoutMin = 0; MaxChainDepth = 40; Prune = $false; ProtectAncestors = $true }
+        $e.ConsolidateTimeoutMin | Should -BeLike 'Must be between 5 and 600*'
         $e.MaxChainDepth | Should -BeLike 'Must be between 2 and 31*'
     }
     It 'flags enum values' {
@@ -245,12 +245,12 @@ Describe 'Save-GISettingsSection' {
     It 'creates settings.json.bak on the second save and preserves other sections' {
         $null = Save-GISettingsSection -Config $cfg -Section vCenter -Values @{ Server = 'vc2' }
         Test-Path "$settingsFile.bak" | Should -BeFalse
-        $null = Save-GISettingsSection -Config (Get-GIConfig -Path $p) -Section Snapshots -Values @{ Keep = 5; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true }
+        $null = Save-GISettingsSection -Config (Get-GIConfig -Path $p) -Section Snapshots -Values @{ ConsolidateTimeoutMin = 45; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true }
         Test-Path "$settingsFile.bak" | Should -BeTrue
         (Get-Content "$settingsFile.bak" -Raw | ConvertFrom-Json -AsHashtable).Keys | Should -Not -Contain 'Snapshots'
         $json = Get-Content $settingsFile -Raw | ConvertFrom-Json -AsHashtable
         $json.vCenter.Server | Should -Be 'vc2'
-        $json.Snapshots.Keep | Should -Be 5
+        $json.Snapshots.ConsolidateTimeoutMin | Should -Be 45
         $json.Snapshots.ContainsKey('Prune') | Should -BeFalse
     }
 
@@ -268,16 +268,16 @@ Describe 'Save-GISettingsSection' {
     }
 
     It 'audits a field-level diff for changed keys only' {
-        $null = Save-GISettingsSection -Config $cfg -Section Snapshots -Values @{ Keep = 4; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true } -By 'DOMAIN\bob'
+        $null = Save-GISettingsSection -Config $cfg -Section Snapshots -Values @{ ConsolidateTimeoutMin = 45; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true } -By 'DOMAIN\bob'
         $a = @(Get-GIAudit -Config $cfg)
         $a.Count | Should -Be 1
         $a[0].action | Should -Be 'settings.save'
         $a[0].target | Should -Be 'Snapshots'
         $a[0].user | Should -Be 'DOMAIN\bob'
         @($a[0].detail.changes).Count | Should -Be 1
-        $a[0].detail.changes[0].key | Should -Be 'Keep'
-        $a[0].detail.changes[0].old | Should -Be 2
-        $a[0].detail.changes[0].new | Should -Be 4
+        $a[0].detail.changes[0].key | Should -Be 'ConsolidateTimeoutMin'
+        $a[0].detail.changes[0].old | Should -Be 60
+        $a[0].detail.changes[0].new | Should -Be 45
     }
 
     It 'never writes secret material and ignores secret keys in Values' {
@@ -293,14 +293,14 @@ Describe 'Save-GISettingsSection' {
     }
 
     It 'throws listing all errors and writes nothing when invalid' {
-        $bad = @{ Keep = 0; MaxChainDepth = 99; Prune = $false; ProtectAncestors = $true }
-        { Save-GISettingsSection -Config $cfg -Section Snapshots -Values $bad } | Should -Throw '*2 error(s)*Keep*MaxChainDepth*'
+        $bad = @{ ConsolidateTimeoutMin = 0; MaxChainDepth = 99; Prune = $false; ProtectAncestors = $true }
+        { Save-GISettingsSection -Config $cfg -Section Snapshots -Values $bad } | Should -Throw '*2 error(s)*ConsolidateTimeoutMin*MaxChainDepth*'
         Test-Path $settingsFile | Should -BeFalse
         @(Get-GIAudit -Config $cfg).Count | Should -Be 0
     }
 
     It 'does nothing (no write, no audit) when nothing changed' {
-        $v = (ConvertFrom-GISettingsForm -Section Snapshots -Form @{ NamePrefix = 'Baseline'; Mode = 'Chain'; Keep = '2'; MaxChainDepth = '10'; ProtectAncestors = 'on'; ConsolidateTimeoutMin = '60'; MinFreeSpacePercent = '15'; CleanupFailedRuns = 'on' }).Values
+        $v = (ConvertFrom-GISettingsForm -Section Snapshots -Form @{ 'CleanupWindow.Start' = '01:00'; 'CleanupWindow.End' = '05:00'; NamePrefix = 'Baseline'; MaxChainDepth = '10'; ProtectAncestors = 'on'; ConsolidateTimeoutMin = '60'; MinFreeSpacePercent = '15' }).Values
         (Save-GISettingsSection -Config $cfg -Section Snapshots -Values $v).Changed.Count | Should -Be 0
         Test-Path $settingsFile | Should -BeFalse
     }

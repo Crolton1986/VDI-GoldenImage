@@ -45,7 +45,7 @@ Describe 'Get-GIConfig' {
         Set-Content $file "@{ Paths = @{ State = 's' }; vCenter = @{ Server = 'x' } }"
         $err = { Get-GIConfig -Path $file } | Should -Throw -PassThru
         foreach ($k in 'Paths.Reports', 'Paths.Logs', 'Horizon.Server', 'GoldenImage.VmName', 'Pools.Test.Name',
-            'Pools.Production', 'Snapshots.Keep', 'Promotion.MaintenanceWindow') {
+            'Pools.Production', 'Snapshots', 'Promotion.MaintenanceWindow') {
             $err.Exception.Message | Should -BeLike "*$k*"
         }
         $err.Exception.Message | Should -Not -BeLike '*Paths.State*'

@@ -299,24 +299,28 @@ Describe 'Approval, promotion, post-check and rollback' {
             $lkg.snapshotName | Should -Be 'GI-20261124-020202'
             $lkg.runId | Should -Be $run.runId
 
-            # Retention runs once production passed, as a finished run, and is recorded on the run
-            Should -Invoke -ModuleName VDI-GIPipeline Invoke-GISnapshotLifecycle -Times 1 -Exactly -ParameterFilter { $RunFinished -and -not $ReportOnly }
-            $saved.retention.removed | Should -Be @('Baseline 26.11.11.1340')
-            $saved.retention.freedGb | Should -Be 60
-            $saved.retention.chain | Should -Be 'Master > Baseline 26.11.20.1249 > GI-20261124-020202'
+            # Lane 5 is not run here: PostCheck only marks the off-hours cleanup as due
+            Should -Invoke -ModuleName VDI-GIPipeline Invoke-GISnapshotLifecycle -Times 0 -Exactly
+            $st = Get-GISnapshotState -Config $cfg
+            $st.prod.name | Should -Be 'GI-20261124-020202'
+            $st.cleanupDue | Should -BeTrue
         }
 
-        It 'stays Completed when snapshot retention throws' {
-            Mock -ModuleName VDI-GIPipeline Invoke-GISnapshotLifecycle { throw 'vCenter gone' }
+        It 'moves the previous production snapshot to the rollback slot and clears testing' {
+            $st = Get-GISnapshotState -Config $cfg
+            $st.prod = [pscustomobject]@{ id = 'vsnap-0'; name = 'GI-old'; runId = '20261101-010101' }
+            $st.testing = [pscustomobject]@{ id = 'vsnap-1'; name = 'GI-20261124-020202'; runId = '20261124-020202' }
+            Save-GISnapshotState -Config $cfg -State $st
             Set-Ctx Pools @(
                 (New-TestPool -Id 'p-a' -Name 'PRD-A' -Snap 'snap-new')
                 (New-TestPool -Id 'p-b' -Name 'PRD-B' -Snap 'snap-new')
             )
             $run = New-ScheduledRun -Config $cfg -Start (Get-Date).AddHours(-1)
             Invoke-GIStagePostCheck -Config $cfg -Run $run | Should -BeTrue
-            $saved = Get-GIRun -Config $cfg -RunId $run.runId
-            $saved.status | Should -Be 'Completed'
-            $saved.retention.errors[0] | Should -Match 'vCenter gone'
+            $st = Get-GISnapshotState -Config $cfg
+            $st.prod.name | Should -Be 'GI-20261124-020202'
+            $st.rollback.name | Should -Be 'GI-old'
+            $st.testing | Should -BeNullOrEmpty
         }
 
         It 'completes, and writes lastKnownGood, when all pools are on the expected snapshot and healthy' {
@@ -386,14 +390,16 @@ Describe 'Approval, promotion, post-check and rollback' {
     }
 
     Describe 'Invoke-GIRollback' {
-        It 'throws without lastKnownGood and without -SnapshotName' {
-            { Invoke-GIRollback -Config $cfg -PoolName 'PRD-A' } | Should -Throw '*No last-known-good*'
+        It 'throws without a rollback snapshot and without -SnapshotName' {
+            { Invoke-GIRollback -Config $cfg -PoolName 'PRD-A' } | Should -Throw '*No rollback snapshot (N-1)*'
             Should -Invoke -ModuleName VDI-GIPipeline Invoke-GIHorizonPushImage -Times 0 -Exactly
         }
 
-        It 'uses the last-known-good snapshot name' {
-            $good = New-AwaitingRun -Config $cfg
-            Set-GILastKnownGood -Config $cfg -Run $good
+        It 'uses the rollback snapshot (N-1), not the production snapshot it is rolling back from' {
+            $st = Get-GISnapshotState -Config $cfg
+            $st.prod = [pscustomobject]@{ id = 'vsnap-9'; name = 'GI-broken'; runId = $null }
+            $st.rollback = [pscustomobject]@{ id = 'vsnap-1'; name = 'GI-20261124-020202'; runId = $null }
+            Save-GISnapshotState -Config $cfg -State $st
             $r = Invoke-GIRollback -Config $cfg -PoolName 'PRD-A'
             $r.SnapshotName | Should -Be 'GI-20261124-020202'
             Should -Invoke -ModuleName VDI-GIPipeline Get-GIHorizonBaseImage -Times 1 -Exactly -ParameterFilter { $SnapshotName -eq 'GI-20261124-020202' }

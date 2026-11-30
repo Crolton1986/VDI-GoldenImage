@@ -18,6 +18,8 @@ function Get-GIApiRouteTable {
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/runs$';                                 R = 'Admin';    H = 'Start-GIApiRun' }
         @{ M = 'GET';    P = '^/images/(?<id>[^/]+)/runs/(?<run>[^/]+)$';                   R = 'Viewer';   H = 'Get-GIApiRun' }
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/runs/(?<run>[^/]+)/retry$';             R = 'Admin';    H = 'Invoke-GIApiRetry' }
+        @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/runs/(?<run>[^/]+)/fixforward$';        R = 'Admin';    H = 'Invoke-GIApiFixForward' }
+        @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/runs/(?<run>[^/]+)/redo$';              R = 'Admin';    H = 'Invoke-GIApiRedo' }
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/runs/(?<run>[^/]+)/stop$';              R = 'Admin';    H = 'Invoke-GIApiStopRun' }
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/runs/(?<run>[^/]+)/approve$';           R = 'Approver'; H = 'Invoke-GIApiApprove' }
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/runs/(?<run>[^/]+)/reject$';            R = 'Approver'; H = 'Invoke-GIApiReject' }
@@ -29,6 +31,7 @@ function Get-GIApiRouteTable {
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/vm/power$';                             R = 'Admin';    H = 'Invoke-GIApiVmPower' }
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/vm/revert$';                            R = 'Admin';    H = 'Invoke-GIApiVmRevert' }
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/pools/(?<pool>[^/]+)/rollback$';        R = 'Admin';    H = 'Invoke-GIApiRollback' }
+        @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/rollback$';                             R = 'Admin';    H = 'Invoke-GIApiRollbackProduction' }
         @{ M = 'GET';    P = '^/images/(?<id>[^/]+)/settings/(?<section>[^/]+)$';           R = 'Viewer';   H = 'Get-GIApiImageSettings' }
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/settings/(?<section>[^/]+)$';           R = 'Admin';    H = 'Save-GIApiImageSettings' }
         @{ M = 'POST';   P = '^/images/(?<id>[^/]+)/settings/(?<section>[^/]+)/test$';      R = 'Admin';    H = 'Test-GIApiImageSettings' }
@@ -317,32 +320,28 @@ function Invoke-GILiveSource {
 function Get-GILiveOutsideRetention {
     <#
     .SYNOPSIS
-      Which snapshots the next retention pass would remove, for the Overview table: the same decision function as
+      Which snapshots the next cleanup would remove, for the Overview table: the same decision function as
       Invoke-GISnapshotLifecycle (Get-GISnapshotPruneCandidates), fed with what the pools use now, what a push is pending
-      for, the last known good and the snapshots of an unfinished run. Returns @{ name; reason } for each. Removes nothing.
+      for, the snapshot roles in state/snapshots.json and an unfinished run's snapshot. Returns @{ name; reason }. Removes nothing.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$ImageConfig, [object[]]$Snapshots = @(), [object[]]$Pools = @(), [string]$LastKnownGood = '')
     $cfg = $ImageConfig.Snapshots; if (-not $cfg) { $cfg = @{} }
-    $keep = if ($cfg['Keep']) { [int]$cfg['Keep'] } else { 2 }
-    $mode = if ($cfg['Mode'] -in 'Tree', 'Chain') { [string]$cfg['Mode'] } else { 'Chain' }
     $pa = if ($cfg.ContainsKey('ProtectAncestors')) { [bool]$cfg['ProtectAncestors'] } else { $true }
-    $protected = [System.Collections.Generic.List[string]]::new()
+    $inUse = [System.Collections.Generic.List[string]]::new()
     $pending = [System.Collections.Generic.List[string]]::new()
     foreach ($p in $Pools) {
-        $s = [string](Get-GIWatcherProp $p 'snapshot' ''); if ($s) { $protected.Add($s) }
+        $s = [string](Get-GIWatcherProp $p 'snapshot' ''); if ($s) { $inUse.Add($s) }
         $n = [string](Get-GIWatcherProp $p 'pending' ''); if ($n) { $pending.Add($n) }
     }
-    if ($LastKnownGood) { $protected.Add($LastKnownGood) }
     $lastRun = @(Get-GIRunList -Config $ImageConfig -Last 1) | Select-Object -First 1
-    if ($lastRun -and [string](Get-GIWatcherProp $lastRun 'status' '') -in 'Running', 'AwaitingApproval', 'Scheduled') {
-        foreach ($n in @([string](Get-GIWatcherProp (Get-GIWatcherProp $lastRun 'snapshot' $null) 'name' ''), [string](Get-GIWatcherProp (Get-GIWatcherProp $lastRun 'safetySnapshot' $null) 'name' ''))) { if ($n) { $protected.Add($n) } }
-    }
+    $keep = Get-GISnapshotKeepMap -State (Get-GISnapshotState -Config $ImageConfig) -InUseNames @($inUse) -Run $lastRun
+    if ($LastKnownGood -and -not $keep.ContainsKey($LastKnownGood)) { $keep[$LastKnownGood] = 'Production snapshot' }
     $snaps = @($Snapshots | ForEach-Object {
             [pscustomobject]@{ Id = [string](Get-GIWatcherProp $_ 'id' (Get-GIWatcherProp $_ 'name' '')); Name = [string](Get-GIWatcherProp $_ 'name' ''); Created = [string](Get-GIWatcherProp $_ 'created' '')
                 ParentId = $(if (Get-GIWatcherProp $_ 'parentId' '') { [string](Get-GIWatcherProp $_ 'parentId' '') } else { $null }) }
         })
-    $plan = @(Get-GISnapshotPruneCandidates -Snapshots $snaps -ProtectedNames @($protected) -PendingNames @($pending) -Keep $keep -ProtectAncestors $pa -Mode $mode -BaselinePatterns (Get-GIBaselineSnapshotPatterns -Config $ImageConfig))
+    $plan = @(Get-GISnapshotPruneCandidates -Snapshots $snaps -Keep $keep -PendingNames @($pending) -ProtectAncestors $pa -ManagedPatterns (Get-GIManagedSnapshotPatterns -Config $ImageConfig))
     return @($plan | Where-Object { $_.Action -eq 'Remove' } | ForEach-Object { [ordered]@{ name = $_.Name; reason = $_.Reason } })
 }
 
@@ -545,13 +544,12 @@ function Start-GIApiRun {
     $p = @{ Config = $img.Config; Action = 'All'; RequestedBy = $Req.User }
     $startSnap = ([string](Get-GIBodyValue $Req.Body 'startSnapshot' '')).Trim()
     if ($startSnap) { $p.StartSnapshot = $startSnap }
-    if ([bool](Get-GIBodyValue $Req.Body 'skipSafetySnapshot' $false)) { $p.SkipSafetySnapshot = $true }
     if ([bool](Get-GIBodyValue $Req.Body 'forceReinstall' $false)) { $p.ForceReinstall = $true }
     try { $r = New-GIRunRequest @p }
     catch { return (New-GIApiError 409 $_.Exception.Message) }
     $notice = 'queued'
     if (Get-GIOpt $Req 'StartRunner') { $notice = & (Get-GIOpt $Req 'StartRunner') $img.Config }
-    Write-GIApiAudit -Req $Req -Action 'run.start' -Target $img.Id -Detail @{ image = $img.Id; request = $r.id; startSnapshot = $startSnap; skipSafetySnapshot = $p.ContainsKey("SkipSafetySnapshot"); forceReinstall = $p.ContainsKey("ForceReinstall") } -ImageConfig $img.Config
+    Write-GIApiAudit -Req $Req -Action 'run.start' -Target $img.Id -Detail @{ image = $img.Id; request = $r.id; startSnapshot = $startSnap; forceReinstall = $p.ContainsKey("ForceReinstall") } -ImageConfig $img.Config
     @{ Code = 202; Body = [ordered]@{ requestId = $r.id; notice = $notice } }
 }
 
@@ -669,6 +667,51 @@ function Invoke-GIApiVmRevert {
     Write-GIApiAudit -Req $Req -Action 'vm.revert' -Target $img.Config.GoldenImage.VmName -Detail @{ image = $img.Id; snapshot = $snap } -Result $(if ($r.Ok) { 'OK' } else { 'Failed' }) -ImageConfig $img.Config
     if (-not $r.Ok) { return (New-GIApiError 502 $r.Error) }
     @{ Code = 200; Body = [ordered]@{ revertedTo = $snap } }
+}
+
+function Invoke-GIApiFollowUp {
+    # Lane 3: queue a new run that fixes forward from, or redoes, a run that failed on the test pool
+    param($Req, [ValidateSet('FixForward', 'Redo')] [string] $Action)
+    $img = Resolve-GIApiImage $Req; if ($img.Error) { return $img.Error }
+    $runId = [string]$Req.Args['run']
+    if (-not (Test-GIRunId $runId) -or -not (Test-Path -LiteralPath (Get-GIRunPath $img.Config $runId))) { return (New-GIApiError 404 'Run not found') }
+    if (Test-GIImageBusy -ImageConfig $img.Config) { return (New-GIApiError 409 'A run is already active for this image.') }
+    try { $null = Resolve-GITestFailedRun -Config $img.Config -RunId $runId } catch { return (New-GIApiError 409 $_.Exception.Message) }
+    $p = @{ Config = $img.Config; Action = 'All'; RequestedBy = $Req.User }
+    if ($Action -eq 'FixForward') { $p.FixForwardFrom = $runId } else { $p.RedoFrom = $runId }
+    if ([bool](Get-GIBodyValue $Req.Body 'forceReinstall' $false)) { $p.ForceReinstall = $true }
+    try { $r = New-GIRunRequest @p } catch { return (New-GIApiError 409 $_.Exception.Message) }
+    $notice = 'queued'
+    if (Get-GIOpt $Req 'StartRunner') { $notice = & (Get-GIOpt $Req 'StartRunner') $img.Config }
+    Write-GIApiAudit -Req $Req -Action $(if ($Action -eq 'FixForward') { 'run.fixforward' } else { 'run.redo' }) -Target $runId -Detail @{ image = $img.Id; request = $r.id; forceReinstall = $p.ContainsKey('ForceReinstall') } -ImageConfig $img.Config
+    @{ Code = 202; Body = [ordered]@{ requestId = $r.id; notice = $notice } }
+}
+
+function Invoke-GIApiFixForward { param($Req) Invoke-GIApiFollowUp -Req $Req -Action FixForward }
+function Invoke-GIApiRedo { param($Req) Invoke-GIApiFollowUp -Req $Req -Action Redo }
+
+function Invoke-GIApiRollbackProduction {
+    # Lane 4: every production pool back to N-1 (or the named snapshot); the snapshot production leaves is tagged and kept
+    param($Req)
+    $img = Resolve-GIApiImage $Req; if ($img.Error) { return $img.Error }
+    $snap = ([string](Get-GIBodyValue $Req.Body 'snapshot' '')).Trim()
+    if ($snap -and $snap -notmatch '^[\w .:()+-]{1,80}$') { return (New-GIApiError 400 'Snapshot name is not valid.') }
+    $policy = ([string](Get-GIBodyValue $Req.Body 'logoffPolicy' 'WAIT_FOR_LOGOFF')).ToUpperInvariant()
+    if ($policy -notin 'WAIT_FOR_LOGOFF', 'FORCE_LOGOFF') { return (New-GIApiError 400 'Logoff policy must be WAIT_FOR_LOGOFF or FORCE_LOGOFF.') }
+    $startTime = Get-Date
+    $at = Get-GIBodyValue $Req.Body 'startTime' $null
+    if ($at) { try { $startTime = [datetime]::Parse([string]$at, [cultureinfo]::InvariantCulture) } catch { return (New-GIApiError 400 'Start time is not a valid date and time.') } }
+    if ($startTime -lt (Get-Date).AddMinutes(-1)) { return (New-GIApiError 400 'Start time is in the past.') }
+    if (-not $snap -and -not (Get-GISnapshotState -Config $img.Config).rollback) { return (New-GIApiError 409 'No rollback snapshot (N-1) is recorded for this image; name the snapshot to roll back to.') }
+    $p = @{ Config = $img.Config; StartTime = $startTime; ForceLogoff = ($policy -eq 'FORCE_LOGOFF') }
+    if ($snap) { $p.SnapshotName = $snap }
+    $runner = if ((Get-GIOpt $Req 'RollbackProductionRunner')) { (Get-GIOpt $Req 'RollbackProductionRunner') } else { { param($a) Connect-GIServices -Config $a.Config -SkipAppVolumes; try { Invoke-GIRollbackProduction @a } finally { Disconnect-GIServices } } }
+    try { $res = & $runner $p } catch {
+        Write-GIApiAudit -Req $Req -Action 'production.rollback' -Target $img.Id -Detail @{ image = $img.Id; snapshot = $snap; error = $_.Exception.Message } -Result 'Failed' -ImageConfig $img.Config
+        return (New-GIApiError 502 $_.Exception.Message)
+    }
+    Write-GIApiAudit -Req $Req -Action 'production.rollback' -Target $img.Id -Detail @{ image = $img.Id; snapshot = [string]$res.SnapshotName; from = [string]$res.RolledBackFrom; pools = @($res.Pools); logoffPolicy = $policy; startTime = $startTime.ToString('o') } -ImageConfig $img.Config
+    @{ Code = 200; Body = [ordered]@{ pools = @($res.Pools); snapshot = [string]$res.SnapshotName; rolledBackFrom = [string]$res.RolledBackFrom; logoffPolicy = $policy; startTime = $startTime.ToString('o') } }
 }
 
 function Invoke-GIApiRollback {

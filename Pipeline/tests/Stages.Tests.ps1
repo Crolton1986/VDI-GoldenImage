@@ -581,7 +581,14 @@ Describe 'Invoke-GIStageSnapshot' {
     It 'only previews retention; nothing is removed before production' {
         $r = Invoke-GIStageSnapshot -Config $cfg -Run $run
         Should -Invoke -ModuleName VDI-GIPipeline Invoke-GISnapshotLifecycle -Times 1 -Exactly -ParameterFilter { $ReportOnly }
-        $r.Message | Should -Match 'After production: 1 snapshot\(s\) to remove \(Baseline 26.11.11.1340\)'
+        $r.Message | Should -Match 'Cleanup candidates now: 1 \(Baseline 26.11.11.1340\)'
+    }
+
+    It 'puts the KBs from Maintain in the snapshot and records it as testing' {
+        $run.stages.Maintain.data = [pscustomobject]@{ kbs = @('KB5050001', 'KB5050002') }
+        $null = Invoke-GIStageSnapshot -Config $cfg -Run $run
+        Should -Invoke -ModuleName VDI-GIPipeline New-GIGoldenSnapshot -Times 1 -Exactly -ParameterFilter { ($Kbs -join ',') -eq 'KB5050001,KB5050002' }
+        (Get-GISnapshotState -Config $cfg).testing.name | Should -Be 'Baseline 26.11.24.0131'
     }
 
     It 'warns when datastore free space is below MinFreeSpacePercent' {
@@ -717,14 +724,14 @@ Describe 'Invoke-GIStageMaintain' {
     It 'runs every step in order on a fresh run and records them' {
         $r = Invoke-GIStageMaintain -Config $cfg -Run $run
         @($global:GITestCtx.Calls) | Should -Be @('Start', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
-        (Steps).id | Should -Be @('RevertToStart', 'RevertFailedRun', 'SafetySnapshot', 'RemoveFailedRunSnapshots', 'PowerOn', 'CopyScript', 'CopyInstallers', 'StartWatcher', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Manifest', 'CollectGuestLogs', 'CleanupGuest', 'Finalize', 'PowerOff')
+        (Steps).id | Should -Be @('DriftCheck', 'RevertToStart', 'PowerOn', 'CopyScript', 'CopyInstallers', 'StartWatcher', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Manifest', 'CollectGuestLogs', 'CleanupGuest', 'Finalize', 'PowerOff')
         @(Steps | Where-Object { $_.status -notin 'Succeeded', 'Skipped' }) | Should -BeNullOrEmpty
         StepStatus 'CopyScript' | Should -Be 'Skipped'
         (Steps | Where-Object id -eq 'Pkg:Horizon').message | Should -Be 'Installed version 1.0'
         (Steps | Where-Object id -eq 'WindowsUpdate').message | Should -BeLike '1 pass(es), 3 update(s) installed*'
         $r.Data.actions | Should -Be @('VmTools', 'Horizon')
         $r.Data.manifest.Horizon | Should -Be '2512.0.0'
-        $run.safetySnapshot.name | Should -Be "pre-maint-$($run.runId)"
+        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 0 -Exactly
     }
 
     Context 'CopyScript writes the guest settings file' {
@@ -752,31 +759,112 @@ Describe 'Invoke-GIStageMaintain' {
         }
     }
 
-    It 'reverts to the chosen start snapshot before taking the safety snapshot' {
+    It 'reverts to the chosen start snapshot' {
         Set-ModVar Snaps @((New-PSnap 'b0' 'Baseline' -MinutesAgo 900), (New-PSnap 'b1' 'Baseline 26.11.25.0945' 'b0' -Current -MinutesAgo 400))
         Set-GIRunOptions -Config $cfg -Run $run -StartSnapshot 'Baseline'
         $null = Invoke-GIStageMaintain -Config $cfg -Run $run
         @($global:GITestCtx.Reverted) | Should -Be @('b0')
-        (Steps | Where-Object id -eq 'RevertToStart').message | Should -Be 'Reverted to Baseline'
+        (Steps | Where-Object id -eq 'RevertToStart').message | Should -Be 'Reverted to Baseline (chosen for this run)'
         $run.startSnapshot.name | Should -Be 'Baseline'
-        $run.safetySnapshot.name | Should -Be "pre-maint-$($run.runId)"
+        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 0 -Exactly
     }
 
-    It 'fails the start-snapshot step when no snapshot has that name' {
+    It 'starts from the production snapshot by default, without a pre-patch snapshot' {
+        Set-ModVar Snaps @((New-PSnap 'n1' 'GI-VM_2026-10_sealed' -MinutesAgo 900), (New-PSnap 'n' 'GI-VM_2026-11_sealed' 'n1' -Current -MinutesAgo 400))
+        $st = Get-GISnapshotState -Config $cfg; $st.prod = [pscustomobject]@{ id = 'n1'; name = 'GI-VM_2026-10_sealed'; runId = 'r1' }; Save-GISnapshotState -Config $cfg -State $st
+        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+        @($global:GITestCtx.Reverted) | Should -Be @('n1')
+        (Steps | Where-Object id -eq 'RevertToStart').message | Should -Be 'Reverted to GI-VM_2026-10_sealed (production snapshot)'
+        (Steps).id | Should -Not -Contain 'SafetySnapshot'
+        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 0 -Exactly
+    }
+
+    It 'stays on the current snapshot when no production snapshot is recorded yet' {
+        Set-ModVar Snaps @((New-PSnap 'b0' 'Baseline' -Current))
+        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+        @($global:GITestCtx.Reverted) | Should -BeNullOrEmpty
+        $run.startSnapshot.name | Should -Be 'Baseline'
+        (Steps | Where-Object id -eq 'RevertToStart').message | Should -BeLike 'Already on Baseline*'
+    }
+
+    It 'fails the start-snapshot step when no snapshot has that name, and reverts nothing' {
         Set-ModVar Snaps @((New-PSnap 'b0' 'Baseline' -Current))
         Set-GIRunOptions -Config $cfg -Run $run -StartSnapshot 'Nope'
         { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw "*'Nope' not found*"
         StepStatus 'RevertToStart' | Should -Be 'Failed'
+        @($global:GITestCtx.Reverted) | Should -BeNullOrEmpty
     }
 
-    It 'uses the snapshot the VM is on as the revert point when the safety snapshot is skipped' {
-        Set-ModVar Snaps @((New-PSnap 'b0' 'Baseline' -Current))
-        Set-GIRunOptions -Config $cfg -Run $run -SkipSafetySnapshot
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 0 -Exactly
-        $run.safetySnapshot.name | Should -Be 'Baseline'
-        $run.safetySnapshot.adopted | Should -BeTrue
-        (Steps | Where-Object id -eq 'SafetySnapshot').message | Should -BeLike 'Skipped by run option*'
+    Context 'drift check' {
+        BeforeEach {
+            Set-ModVar Snaps @((New-PSnap 'n' 'GI-VM_2026-11_sealed' -Current -MinutesAgo 600))
+            Mock -ModuleName VDI-GIPipeline New-Snapshot {
+                foreach ($x in $global:GITestCtx.Snaps) { $x.IsCurrent = $false }
+                $new = [pscustomobject]@{ Id = 'drift-1'; Name = $Name; Created = (Get-Date); ParentSnapshotId = 'n'; IsCurrent = $true; Description = $Description }
+                $global:GITestCtx.Snaps = @($global:GITestCtx.Snaps) + $new
+                $new
+            }
+        }
+        It 'snapshots a VM that was powered on since its snapshot, flags it, and builds on it' {
+            Set-ModVar Events @([pscustomobject]@{ PSTypeName = 'VMware.Vim.VmPoweredOnEvent'; CreatedTime = (Get-Date).AddMinutes(-300); UserName = 'DOM\admin' })
+            $r = Invoke-GIStageMaintain -Config $cfg -Run $run
+            Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 1 -Exactly -ParameterFilter { $Name -like 'GI-VM_*_drift' }
+            $run.drift.after | Should -Be 'GI-VM_2026-11_sealed'
+            $run.startSnapshot.id | Should -Be 'drift-1'
+            (Steps | Where-Object id -eq 'RevertToStart').message | Should -BeLike 'Already on GI-VM_*_drift (drift snapshot)'
+            @($r.Data.warnings) -join ' ' | Should -Match 'changed outside the pipeline'
+        }
+        It 'does nothing when the VM was not touched since its snapshot' {
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 0 -Exactly
+            (Steps | Where-Object id -eq 'DriftCheck').message | Should -Be 'No changes since GI-VM_2026-11_sealed'
+        }
+        It 'ignores power-ons from before the last revert (a failed run that was reverted)' {
+            Set-ModVar Events @(
+                [pscustomobject]@{ PSTypeName = 'VMware.Vim.VmPoweredOnEvent'; CreatedTime = (Get-Date).AddMinutes(-300) }
+                [pscustomobject]@{ CreatedTime = (Get-Date).AddMinutes(-200); UserName = 'svc'; Info = [pscustomobject]@{ DescriptionId = 'VirtualMachine.revertToSnapshot' } }
+            )
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 0 -Exactly
+        }
+        It 'counts unreadable events as drift' {
+            Mock -ModuleName VDI-GIPipeline Get-VIEvent { throw 'no permission' }
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            $run.drift.reason | Should -Match "Couldn't read vCenter events"
+        }
+    }
+
+    Context 'lane 2: failure before the snapshot' {
+        BeforeEach {
+            Set-ModVar Snaps @((New-PSnap 'n' 'GI-VM_2026-11_sealed' -Current -MinutesAgo 600))
+            Mock -ModuleName VDI-GIPipeline Invoke-GIGuestLogCollection { $global:GITestCtx.Calls.Add('Logs'); [pscustomobject]@{ Skipped = $false; Message = 'ok' } }
+        }
+        It 'collects guest logs, then reverts to the start snapshot; nothing is created or deleted' {
+            Set-ModVar FailAction 'Horizon'
+            { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw '*1603*'
+            $global:GITestCtx.Calls | Should -Contain 'Logs'
+            @($global:GITestCtx.Reverted) | Should -Be @('n')
+            $run.revertedOnFailure | Should -BeTrue
+            Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 0 -Exactly
+            @($global:GITestCtx.Removed) | Should -BeNullOrEmpty
+            Should -Invoke -ModuleName VDI-GIPipeline Write-GILog -ParameterFilter { $Message -like "*reverted golden VM to 'GI-VM_2026-11_sealed'*" }
+        }
+        It 'starts Maintain over on the next attempt' {
+            Set-ModVar FailAction 'Horizon'
+            { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
+            Set-ModVar FailAction $null
+            $global:GITestCtx.Calls.Clear()
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            @($global:GITestCtx.Calls) | Should -Be @('Start', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Exit', 'Logs', 'Cleanup', 'Finalize')
+            $run.revertedOnFailure | Should -BeFalse
+        }
+        It 'leaves the VM alone when GoldenImage.RevertOnFailure is off' {
+            $cfg.GoldenImage.RevertOnFailure = $false
+            Set-ModVar FailAction 'Horizon'
+            { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
+            @($global:GITestCtx.Reverted) | Should -BeNullOrEmpty
+            Should -Invoke -ModuleName VDI-GIPipeline Write-GILog -ParameterFilter { $Message -like '*RevertOnFailure is off*' }
+        }
     }
 
     It 'marks only the failing package step Failed and stops there' {
@@ -789,117 +877,64 @@ Describe 'Invoke-GIStageMaintain' {
         $global:GITestCtx.Calls | Should -Not -Contain 'Finalize'
     }
 
-    It 'resumes at the failed package, skipping finished updates and packages' {
-        Set-ModVar FailAction 'Horizon'
-        { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
-        Set-ModVar FailAction $null
-        Set-ModVar Snaps @(New-PSnap 'snap-safe' "pre-maint-$($run.runId)")
-        $global:GITestCtx.Calls.Clear()
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        @($global:GITestCtx.Calls) | Should -Be @('Start', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
-        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 1 -Exactly
-        Should -Invoke -ModuleName VDI-GIPipeline Start-VM -Times 2 -Exactly
-        (Steps | Where-Object id -eq 'WindowsUpdate').message | Should -BeLike '*(earlier attempt)'
-    }
+    Context 'resume (RevertOnFailure off)' {
+        BeforeEach { $cfg.GoldenImage.RevertOnFailure = $false }
 
-    It 'resumes from a chosen step' {
-        Set-ModVar FailAction 'Horizon'
-        { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
-        Set-ModVar FailAction $null
-        Set-ModVar Snaps @(New-PSnap 'snap-safe' "pre-maint-$($run.runId)")
-        $global:GITestCtx.Calls.Clear()
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run -FromStep 'Pkg:VmTools'
-        @($global:GITestCtx.Calls) | Should -Be @('Start', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
-    }
+        It 'resumes at the failed package, skipping finished updates and packages' {
+            Set-ModVar FailAction 'Horizon'
+            { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
+            Set-ModVar FailAction $null
+            $global:GITestCtx.Calls.Clear()
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            @($global:GITestCtx.Calls) | Should -Be @('Start', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
+            Should -Invoke -ModuleName VDI-GIPipeline Start-VM -Times 2 -Exactly
+            (Steps | Where-Object id -eq 'WindowsUpdate').message | Should -BeLike '*(earlier attempt)'
+        }
 
-    It 'restarts from the beginning after a snapshot revert and reuses the reverted-to safety snapshot' {
-        Set-ModVar FailAction 'Horizon'
-        { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
-        Set-ModVar FailAction $null
-        Set-ModVar Snaps @(New-PSnap 'snap-safe' "pre-maint-$($run.runId)" -Current)
-        Set-ModVar Events @([pscustomobject]@{ CreatedTime = (Get-Date); UserName = 'DOM\admin'; Info = [pscustomobject]@{ DescriptionId = 'VirtualMachine.revertToSnapshot' } })
-        $global:GITestCtx.Calls.Clear()
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        @($global:GITestCtx.Calls) | Should -Be @('Start', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
-        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 1 -Exactly
-        Should -Invoke -ModuleName VDI-GIPipeline Write-GILog -ParameterFilter { $Message -like '*reverted*restarting Maintain*' }
-    }
+        It 'resumes from a chosen step' {
+            Set-ModVar FailAction 'Horizon'
+            { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
+            Set-ModVar FailAction $null
+            $global:GITestCtx.Calls.Clear()
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run -FromStep 'Pkg:VmTools'
+            @($global:GITestCtx.Calls) | Should -Be @('Start', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
+        }
 
-    It 'takes a new safety snapshot when the VM was reverted to a different snapshot' {
-        Set-ModVar FailAction 'Horizon'
-        { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
-        Set-ModVar FailAction $null
-        Set-ModVar Snaps @(New-PSnap 'snap-safe' "pre-maint-$($run.runId)")
-        Set-ModVar Events @([pscustomobject]@{ CreatedTime = (Get-Date); UserName = 'DOM\admin'; Info = [pscustomobject]@{ DescriptionId = 'VirtualMachine.revertToSnapshot' } })
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 2 -Exactly
-        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 1 -Exactly -ParameterFilter { $Name -match "^pre-maint-$($run.runId)-\d{6}$" }
-    }
+        It 'restarts from the beginning after someone reverted the VM' {
+            Set-ModVar FailAction 'Horizon'
+            { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
+            Set-ModVar FailAction $null
+            Set-ModVar Events @([pscustomobject]@{ CreatedTime = (Get-Date); UserName = 'DOM\admin'; Info = [pscustomobject]@{ DescriptionId = 'VirtualMachine.revertToSnapshot' } })
+            $global:GITestCtx.Calls.Clear()
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            @($global:GITestCtx.Calls) | Should -Be @('Start', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
+            Should -Invoke -ModuleName VDI-GIPipeline Write-GILog -ParameterFilter { $Message -like '*reverted*restarting Maintain*' }
+        }
 
-    It 'restarts from the beginning when vCenter events cannot be read' {
-        Set-ModVar FailAction 'Horizon'
-        { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
-        Set-ModVar FailAction $null
-        Mock -ModuleName VDI-GIPipeline Get-VIEvent { throw 'no permission' }
-        $global:GITestCtx.Calls.Clear()
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        $global:GITestCtx.Calls | Should -Contain 'WindowsUpdate'
-        $global:GITestCtx.Calls | Should -Contain 'Pkg:VmTools'
-    }
+        It 'restarts from the beginning when vCenter events cannot be read' {
+            Set-ModVar FailAction 'Horizon'
+            { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
+            Set-ModVar FailAction $null
+            Mock -ModuleName VDI-GIPipeline Get-VIEvent { throw 'no permission' }
+            $global:GITestCtx.Calls.Clear()
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            $global:GITestCtx.Calls | Should -Contain 'WindowsUpdate'
+            $global:GITestCtx.Calls | Should -Contain 'Pkg:VmTools'
+        }
 
-    It 'reverts to a failed run''s outer safety snapshot, then removes the leftovers after its own snapshot' {
-        $failed = New-GIRun -Config $cfg -RunId '20261124-143957'; $failed.status = 'Failed'; Save-GIRun -Config $cfg -Run $failed
-        Set-ModVar Snaps @(
-            (New-PSnap 'b' 'Baseline 26.11.20.1249' -MinutesAgo 600)
-            (New-PSnap 'p1' 'pre-maint-20261124-143957' 'b' -MinutesAgo 300)
-            (New-PSnap 'p2' 'pre-maint-20261124-143957' 'p1' -Current -MinutesAgo 200)
-        )
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        @($global:GITestCtx.Reverted) | Should -Be @('p1')
-        @($global:GITestCtx.Removed) | Should -Be @('p1', 'p2')
-        (Steps | Where-Object id -eq 'RevertFailedRun').message | Should -Be 'Reverted to pre-maint-20261124-143957 (run 20261124-143957 is Failed)'
-        (Steps | Where-Object id -eq 'RemoveFailedRunSnapshots').message | Should -Be 'Removed 2: pre-maint-20261124-143957, pre-maint-20261124-143957'
-        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 1 -Exactly
-    }
-
-    It 'leaves snapshots of a run that is still awaiting approval' {
-        $other = New-GIRun -Config $cfg -RunId '20261124-143957'; $other.status = 'AwaitingApproval'; Save-GIRun -Config $cfg -Run $other
-        Set-ModVar Snaps @((New-PSnap 'p1' 'pre-maint-20261124-143957' -Current))
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        @($global:GITestCtx.Reverted) | Should -BeNullOrEmpty
-        @($global:GITestCtx.Removed) | Should -BeNullOrEmpty
-        (Steps | Where-Object id -eq 'RemoveFailedRunSnapshots').message | Should -Be 'No failed-run safety snapshots'
-    }
-
-    It 'only reports when Snapshots.CleanupFailedRuns is off' {
-        $cfg.Snapshots = @{ CleanupFailedRuns = $false }
-        Set-ModVar Snaps @((New-PSnap 'p1' 'pre-maint-20261101-010101' -Current))
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        @($global:GITestCtx.Reverted) | Should -BeNullOrEmpty
-        @($global:GITestCtx.Removed) | Should -BeNullOrEmpty
-        (Steps | Where-Object id -eq 'RevertFailedRun').message | Should -BeLike 'Would revert to pre-maint-20261101-010101*'
-        (Steps | Where-Object id -eq 'RemoveFailedRunSnapshots').message | Should -BeLike 'Would remove 1:*'
-    }
-
-    It 'removes nothing while a push is pending' {
-        Set-ModVar Usage @{ Current = @(); Pending = @('Baseline 26.11.25.0100'); Unresolved = @() }
-        Set-ModVar Snaps @((New-PSnap 'b' 'Baseline 26.11.20.1249' -Current), (New-PSnap 'p1' 'pre-maint-20261101-010101' 'b'))
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        @($global:GITestCtx.Removed) | Should -BeNullOrEmpty
-        (Steps | Where-Object id -eq 'RemoveFailedRunSnapshots').message | Should -BeLike 'Nothing removed: a push is pending*'
-    }
-
-    It 'does not treat its own revert as a user revert when resuming' {
-        Set-ModVar Snaps @((New-PSnap 'b' 'Baseline' -MinutesAgo 600), (New-PSnap 'p1' 'pre-maint-20261101-010101' 'b' -Current))
-        # vCenter's clock: the event lands a few seconds after the step times recorded on this host
-        Set-ModVar Events @([pscustomobject]@{ CreatedTime = (Get-Date).AddSeconds(5); UserName = 'svc'; Info = [pscustomobject]@{ DescriptionId = 'VirtualMachine.revertToSnapshot' } })
-        Set-ModVar FailAction 'Horizon'
-        { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
-        Set-ModVar FailAction $null
-        $global:GITestCtx.Calls.Clear()
-        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
-        @($global:GITestCtx.Calls) | Should -Be @('Start', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
-        @($global:GITestCtx.Reverted).Count | Should -Be 1
+        It 'does not treat its own revert to the start snapshot as a user revert when resuming' {
+            Set-ModVar Snaps @((New-PSnap 'b' 'Baseline' -MinutesAgo 600), (New-PSnap 'n' 'GI-VM_2026-11_sealed' 'b' -Current))
+            Set-GIRunOptions -Config $cfg -Run $run -StartSnapshot 'Baseline'
+            # vCenter's clock: the event lands a few seconds after the step times recorded on this host
+            Set-ModVar Events @([pscustomobject]@{ CreatedTime = (Get-Date).AddSeconds(5); UserName = 'svc'; Info = [pscustomobject]@{ DescriptionId = 'VirtualMachine.revertToSnapshot' } })
+            Set-ModVar FailAction 'Horizon'
+            { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
+            Set-ModVar FailAction $null
+            $global:GITestCtx.Calls.Clear()
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            @($global:GITestCtx.Calls) | Should -Be @('Start', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
+            @($global:GITestCtx.Reverted).Count | Should -Be 1
+        }
     }
 
     It 'starts the watcher with a new attempt id, then waits for it once for all guest steps' {
@@ -932,7 +967,6 @@ Describe 'Invoke-GIStageMaintain' {
         Set-ModVar FailAction 'Horizon'
         { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw
         Set-ModVar FailAction $null
-        Set-ModVar Snaps @(New-PSnap 'snap-safe' "pre-maint-$($run.runId)")
         $null = Invoke-GIStageMaintain -Config $cfg -Run $run
         Should -Invoke -ModuleName VDI-GIPipeline Start-GIGuestWatcher -Times 1 -Exactly -ParameterFilter { -not $ResetSteps }
     }

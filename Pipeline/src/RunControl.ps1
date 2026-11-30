@@ -224,11 +224,20 @@ function Assert-GIRunRequest {
         if ($action -ne 'All') { throw 'A start snapshot can only be given when starting a new run.' }
         if ($startSnap -notmatch '^[\w .:()+-]{1,80}$') { throw "Invalid start snapshot name '$startSnap'." }
     }
-    if ([bool](& $get 'skipSafetySnapshot') -and $action -ne 'All') { throw 'Skipping the safety snapshot can only be set when starting a new run.' }
+    foreach ($k in 'fixForwardFrom', 'redoFrom') {
+        $v = [string](& $get $k)
+        if (-not $v) { continue }
+        if ($action -ne 'All') { throw 'Fix forward and redo start a new run.' }
+        if ($v -notmatch '^\d{8}-\d{6}$') { throw "Invalid run id '$v'." }
+        $null = Resolve-GITestFailedRun -Config $Config -RunId $v
+    }
+    if ([string](& $get 'fixForwardFrom') -and [string](& $get 'redoFrom')) { throw 'Pick fix forward or redo, not both.' }
+    if ([string](& $get 'fixForwardFrom') -and $startSnap) { throw 'Fix forward starts on the failed run''s snapshot; leave the start snapshot empty.' }
     if ([bool](& $get 'forceReinstall') -and $action -notin 'All', 'FromStage', 'Stage') { throw 'Force reinstall only applies to runs.' }
     if ($action -eq 'Rollback') {
         $pool = [string](& $get 'pool')
-        if ((Get-GIConfigPoolNames -Config $Config) -notcontains $pool) { throw "Pool '$pool' is not configured." }
+        # No pool: every production pool (lane 4)
+        if ($pool -and (Get-GIConfigPoolNames -Config $Config) -notcontains $pool) { throw "Pool '$pool' is not configured." }
         $snap = [string](& $get 'snapshotName')
         if ($snap -and $snap -notmatch '^[\w .:()-]{1,80}$') { throw "Invalid snapshot name '$snap'." }
     }
@@ -246,8 +255,9 @@ function New-GIRunRequest {
         [string] $SnapshotName,
         [switch] $ForceLogoff,
         [string] $StartSnapshot,
-        [switch] $SkipSafetySnapshot,
         [switch] $ForceReinstall,
+        [string] $FixForwardFrom,
+        [string] $RedoFrom,
         [Parameter(Mandatory)] [string] $RequestedBy
     )
     $req = [ordered]@{
@@ -259,8 +269,9 @@ function New-GIRunRequest {
         snapshotName = if ($SnapshotName) { $SnapshotName.Trim() } else { $null }
         forceLogoff = [bool]$ForceLogoff
         startSnapshot = if ($StartSnapshot) { $StartSnapshot.Trim() } else { $null }
-        skipSafetySnapshot = [bool]$SkipSafetySnapshot
         forceReinstall = [bool]$ForceReinstall
+        fixForwardFrom = if ($FixForwardFrom) { $FixForwardFrom } else { $null }
+        redoFrom = if ($RedoFrom) { $RedoFrom } else { $null }
         requestedBy = $RequestedBy; requestedAt = (Get-Date).ToString('o')
     }
     Assert-GIRunRequest -Config $Config -Request $req

@@ -58,28 +58,44 @@ Setup progress is saved in `config/setup.json`, and each background step writes 
 ## What it does
 
 ```
-Preflight -> Maintain -> Snapshot -> TestPush -> Validate -> Approval -> Promote -> PostCheck
-   |            |           |           |           |           |           |          |
- checks,     Windows     GI-<RunId>  push to     Horizon,    approve /   schedule   production
- safety      Update +    snapshot,   test pool   guest and   reject      pool       pools on
- snapshot    agents in   retention               App Volumes (dashboard  pushes     new image,
- pre-maint-* guest       report                  checks      or script)  per window last-known-good
+Preflight -> Maintain -> Snapshot -> TestPush -> Validate -> Approval -> Promote -> PostCheck -> Cleanup
+   |            |           |           |           |           |           |          |            |
+ checks      start on    Sealed N    push N to   Horizon,    approve /   schedule   production   off-hours:
+             Sealed N-1, (VM off,    test pool   guest and   reject      pool       on N, N-1    delete what
+             patch, seal no memory)              App Volumes             pushes     is rollback  no pool uses
 ```
 
-1. Preflight checks that the golden VM is powered off, that every ticked package has an installer on the host (when an installer folder is set) and that no pool has a push pending, then takes a safety snapshot named `pre-maint-<RunId>`.
-2. Maintain powers the VM on, patches it and installs the packages inside the guest, then runs the finalize action and waits for power off. The sub-steps are RevertToStart (only when a start snapshot is chosen), RevertFailedRun, SafetySnapshot, RemoveFailedRunSnapshots, PowerOn, CopyScript, CopyInstallers, StartWatcher, EnableUpdates, WindowsUpdate, one `Pkg:<Action>` per package, Reboot, Manifest, CleanupGuest, Finalize and PowerOff. The run page shows each one's status, start time, duration and latest message.
+Pools decide which snapshots live. Everything else gets merged. The lifecycle diagram is `docs/snapshot-lifecycle.webp`; its five lanes are described under "Snapshot lifecycle" below.
+
+1. Preflight checks that the golden VM is powered off, that every ticked package has an installer on the host (when an installer folder is set), that no pool has a push pending and that no other run's snapshot is still in testing.
+2. Maintain starts from the production snapshot (Sealed N-1), patches the guest and installs the packages, then runs the finalize action and waits for power off. There's no pre-patch snapshot: Sealed N-1 already is the pre-patch state. The sub-steps are DriftCheck, RevertToStart, PowerOn, CopyScript, CopyInstallers, StartWatcher, EnableUpdates, WindowsUpdate, one `Pkg:<Action>` per package, Reboot, Manifest, CleanupGuest, Finalize and PowerOff. The run page shows each one's status, start time, duration and latest message.
 
    StartWatcher copies a small watcher into the guest and starts it as a one-shot scheduled task running as SYSTEM. The watcher runs EnableUpdates, WindowsUpdate and the packages in order and writes one status file per step. The host reads those files and the watcher log over VMware Tools and mirrors them into the run. On the run page, expand a guest step to see its live log. The watcher never reboots the guest itself. When a step needs a reboot (Windows Update, an installer or a fix), the watcher asks and the host does it, then starts the watcher again where it left off.
 
    `GoldenImage.ActionTimeoutMin` (Settings → Packages, default 60 minutes) applies per attempt of a step. When it runs out, the host stops the watcher and the installer processes in the guest and fails the step. If a step fails with an error a fix script knows, the watcher applies the fix and retries; see "Adding a fix script". CleanupGuest removes everything from `GoldenImage.GuestWorkDir` before Finalize, so clones don't inherit it. The guest log is kept as `logs/<RunId>.watcher.guest.log`; the host's live copy is `logs/<RunId>.watcher.log`.
-3. Snapshot creates `GI-<RunId>` with a manifest of the installed agent versions, then applies the retention policy.
+3. Snapshot creates `<VM>_<yyyy-MM>_sealed` from the powered-off VM, without memory, with the run id, the installed KBs and the agent versions in its description. It only previews cleanup.
 4. TestPush pushes the snapshot to the test pool.
-5. Validate checks Horizon (machine state), the guest (required services on a sample of machines) and App Volumes (test packages attached).
+5. Validate checks Horizon (machine state), the guest (required services on a sample of machines) and App Volumes. If a check fails, the test pool is pushed back to production first and the run stops as *Test failed* until someone picks Fix forward or Redo.
 6. Approval waits for a person. With `Promotion.AutoPromote = $true` it approves itself when validation passes.
 7. Promote schedules the push for each production pool at the approved start time.
-8. PostCheck runs after the window. When every production pool is on the new image, the snapshot becomes the last-known-good.
+8. PostCheck runs after the window. When every production pool is on the new image, N becomes the production snapshot, the old production snapshot becomes the rollback point (N-1), and cleanup is due.
+9. Cleanup runs from the hourly PostCheck task inside `Snapshots.CleanupWindow` (default 01:00 to 05:00), once no pool is pushing or provisioning.
 
-If something is wrong after promotion, `-Stage Rollback` pushes the last-known-good snapshot to a pool.
+If something is wrong after promotion, `-Stage Rollback` pushes every production pool back to N-1.
+
+## Snapshot lifecycle
+
+The golden VM's chain is `Base > Sealed N-1 > Sealed N`. The base (root) snapshot is never removed and doesn't count, so rollback depth is one: N-1. During testing a third sealed snapshot exists; after promote and cleanup it's two again. `state/snapshots.json` records which sealed snapshot is production, rollback, in testing, rolled back or abandoned (format in `docs/CONTRACT.md`).
+
+| Lane | What happens |
+|---|---|
+| 1. Perfect run | Start on Sealed N-1, VM off. If the VM changed since that snapshot (a power-on or reconfigure in vCenter's events), Maintain first takes `<VM>_<yyyy-MM-dd>_drift`, flags the run and builds on it. Patch, seal, shut down, snapshot Sealed N, push to the test pool, validate, approve, promote, cleanup. |
+| 2. Fails before the snapshot | Guest logs are pulled first, because the revert throws them away. Then the VM is powered off and reverted to the start snapshot. Nothing is created or deleted, so pools and the rollback point never see the failed run. A retry starts Maintain over. `GoldenImage.RevertOnFailure = $false` leaves the VM as it is for inspection instead. |
+| 3. Test pool fails | The test pool goes back to production before anything else; a snapshot a pool points at is never touched. The run waits as *Test failed*. **Fix forward** reverts the VM to N, applies your fix (changed settings, installers or fix scripts), reseals and snapshots `N.1` under N, retests, then goes through approval. **Redo** abandons N and starts a lane 1 run from N-1. Cleanup removes N once nothing uses it. |
+| 4. Rollback after promotion | Every production pool is pushed back to N-1 together. It's a pool push, not a VM revert, so N stays on the golden VM for inspection, tagged rolled back in the state file and with `[ROLLED BACK date]` at the start of its vCenter description. Cleanup keeps it. With N-1 retention there's no second step back until a fix ships. The next run starts from N-1, or fixes forward from N. |
+| 5. Cleanup and consolidation | Off-hours, after every push finished. Each pipeline snapshot that no pool uses and that isn't production, the rollback point, in testing or rolled back is deleted, oldest first; deleting is the consolidation, vSphere merges its delta into the child. After each removal the pipeline consolidates disks if vCenter flags it and re-checks that every pool's snapshot still resolves in Horizon. If vCenter still flags consolidation at the end, it tries once more and emails the report. |
+
+Snapshots named by earlier versions (`Baseline yy.MM.dd.HHmm`, `GI-*`, `pre-maint-*`) are managed too. On the first cleanup after upgrading, the production snapshot comes from `lastKnownGood.json` and the rollback point from the nearest older Baseline above it; the `pre-maint-*` snapshots and older Baselines go.
 
 Each run has a state file in `state/`, an HTML report in `reports/` and a log in `logs/`. The file formats are in `docs/CONTRACT.md`.
 
@@ -173,7 +189,7 @@ Changes made in the dashboard are saved to `config/settings.json`, which is laye
 | GoldenImage.GuestScript | AppVolManager, AppVolEnforceSSLVal, AppVolDisableSpoolerRestart, AppVolMaxDelayTimeOutS, DemConfigPath, HorizonAgentExecScriptTimeout, HorizonAgentAddLocal, HorizonAgentRemove, DelPerfTrackerDesktopIcon | Written to `VDI-GoldenImage.ps1.config` in the guest at the start of each run (Settings → Guest script). Unset values keep the script defaults. |
 | Pools | Test, Production, PushTimeoutMin | Test is one pool, Production is a list. Each pool has Name and LogoffPolicy (FORCE_LOGOFF or WAIT_FOR_LOGOFF). |
 | Validation | GuestSampleCount, RequiredServices, MachineReadyTimeoutMin, StuckMachineGraceMin, AutoRecreateStuckMachines, MaxRecreateAttempts | Services are checked on that many test machines. A test clone still in AGENT_UNREACHABLE or ERROR after the grace period is deleted so Horizon recreates it (test pool only, never production). Each deletion shows as a Recreated check in the report. |
-| Snapshots | NamePrefix, Mode, Keep, MaxChainDepth, Prune, ProtectAncestors, ConsolidateTimeoutMin, MinFreeSpacePercent | Naming and retention. See Safety behavior. |
+| Snapshots | CleanupWindow (Start, End), Prune, ProtectAncestors, MaxChainDepth, ConsolidateTimeoutMin, MinFreeSpacePercent, NamePrefix (legacy names only) | Lifecycle and cleanup. See Snapshot lifecycle and Safety behavior. |
 | Promotion | AutoPromote, MaintenanceWindow | MaintenanceWindow has Days and StartTime. The next matching window is used when you don't pass `-StartTime`. |
 | Email | Enabled, SmtpServer, Port, From, To, UseSsl | Run report by mail. |
 | Dashboard | Port, CertificateThumbprint, ViewerGroup, ApproverGroup, AdminGroup, RefreshSeconds | Web dashboard. Shown read-only in the dashboard. Edit the psd1 and restart it. |
@@ -202,8 +218,16 @@ Run from the Pipeline folder on the management server.
 # Continue an existing run from a stage, through Validate
 .\Invoke-GIPipeline.ps1 -FromStage TestPush -RunId 20261124-213005
 
-# Resume Maintain at a sub-step (SafetySnapshot restarts it), then continue through Validate
+# Resume Maintain at a sub-step (DriftCheck restarts it), then continue through Validate. Only useful with
+# GoldenImage.RevertOnFailure off; by default a failed Maintain reverts the VM and the retry starts over.
 .\Invoke-GIPipeline.ps1 -FromStage Maintain -FromStep Pkg:Horizon -RunId 20261124-213005
+
+# A run failed on the test pool: fix forward from its snapshot N (seals N.1), or redo from production
+.\Invoke-GIPipeline.ps1 -Stage All -FixForwardFrom 20261124-213005
+.\Invoke-GIPipeline.ps1 -Stage All -RedoFrom 20261124-213005
+
+# Snapshot cleanup now, outside the window (it otherwise runs from the hourly PostCheck task)
+.\Invoke-GIPipeline.ps1 -Stage Cleanup -Force
 
 # Run the request queued by the dashboard (what the VDI-GI-Runner task does)
 .\Invoke-GIPipeline.ps1 -FromRequest
@@ -211,9 +235,7 @@ Run from the Pipeline folder on the management server.
 
 `-FromStage` accepts Preflight, Maintain, Snapshot, TestPush or Validate. It runs that stage and every stage after it up to Validate, and it needs `-RunId`.
 
-Retrying Maintain after it failed or was interrupted resumes at the first unfinished sub-step. The safety snapshot, enabling updates, Windows Update and packages that already succeeded are skipped. Power on, the file copies, starting the watcher and everything from the reboot onward always run again. A guest step that was halfway through is started over as a new attempt. `-FromStep <id>` (with `-FromStage Maintain` or `-Stage Maintain`) picks the step to resume from instead, and `-FromStep SafetySnapshot` restarts Maintain completely. Steps kept from an earlier attempt show a *Resumed* tag on the run page. The Result block of a finished run says whether the test pool received the snapshot and how many production pools were updated, are still scheduled or failed. If the golden VM was reverted to a snapshot since the earlier attempt started (the pipeline checks vCenter's events for a revert task), the earlier work is gone, so Maintain restarts from the beginning no matter what you asked for. When it can't read the events, it restarts as well, to be safe. After a revert to the run's own `pre-maint-<RunId>` snapshot, that snapshot is reused; after a revert to any other snapshot, a new `pre-maint-<RunId>-<time>` is taken.
-
-A run that fails leaves the golden VM in whatever state it failed in, plus its `pre-maint-<RunId>` snapshot. When the next run's Maintain starts and the VM still sits on such a snapshot (the run is Failed, Rejected or RolledBack, or its run file is gone), Maintain first reverts to the oldest one in that chain, which is the state before the failed run touched the VM. Then it takes its own safety snapshot and removes the failed runs' `pre-maint` snapshots, oldest first, with disk consolidation after each. Nothing is removed while a push is pending or Horizon can't be reached, and a run's own snapshot or one still in use is never touched. Turn this off with Settings → Snapshots → Clean up after failed runs (`Snapshots.CleanupFailedRuns`); Maintain then only reports what it would revert and remove. Every invocation except `-Stage Status` takes the pipeline lock (`state/pipeline.lock`), so scheduled, command-line and dashboard runs never overlap.
+By default a failed Maintain collects the guest logs, then powers the VM off and reverts it to the start snapshot, so retrying starts Maintain over. With `GoldenImage.RevertOnFailure = $false`, or after an interruption, retrying resumes at the first unfinished sub-step. Enabling updates, Windows Update and packages that already succeeded are skipped. Power on, the file copies, starting the watcher and everything from the reboot onward always run again. A guest step that was halfway through is started over as a new attempt. `-FromStep <id>` (with `-FromStage Maintain` or `-Stage Maintain`) picks the step to resume from instead, and `-FromStep DriftCheck` restarts Maintain completely. Steps kept from an earlier attempt show a *Resumed* tag on the run page. The Result block of a finished run says whether the test pool received the snapshot and how many production pools were updated, are still scheduled or failed. If the golden VM was reverted to a snapshot since the earlier attempt started (the pipeline checks vCenter's events for a revert task), the earlier work is gone, so Maintain restarts from the beginning no matter what you asked for. When it can't read the events, it restarts as well, to be safe. Every invocation except `-Stage Status` takes the pipeline lock (`state/pipeline.lock`), so scheduled, command-line and dashboard runs never overlap.
 
 Approval:
 
@@ -231,11 +253,12 @@ Approval:
 .\Approve-GIPromotion.ps1 -RunId 20261124-213005 -WhatIf
 ```
 
-Rollback pushes the last-known-good snapshot, or a named one, to a pool:
+Rollback (lane 4) pushes every production pool back to the rollback snapshot N-1, or a named one. With `-PoolName` it moves that one pool and changes no snapshot roles:
 
 ```powershell
+.\Invoke-GIPipeline.ps1 -Stage Rollback
+.\Invoke-GIPipeline.ps1 -Stage Rollback -SnapshotName W11_2026-10_sealed -ForceLogoff
 .\Invoke-GIPipeline.ps1 -Stage Rollback -PoolName PRD-W11
-.\Invoke-GIPipeline.ps1 -Stage Rollback -PoolName PRD-W11 -SnapshotName GI-20261027-203000 -ForceLogoff
 ```
 
 Exit codes for `Invoke-GIPipeline.ps1`:
@@ -303,7 +326,7 @@ The pool table's *Last pushed* column comes from the run history (the test pool 
 
 * **Start run** (Admin) asks for confirmation and queues a full run for that image. **Retry from this step** continues a failed run. Different images can run at the same time; one image runs one run at a time.
 * The approval panel shows the validation results and the pools that will be updated. Approve (with an optional start time) and Reject (comment required) are for Approvers and Admins. If two people act at once the second sees who decided first.
-* **Roll back** on the Overview tab pushes a snapshot to one pool (default last known good), with a logoff policy and start now or later. It has no stages and no run page; a run it relates to gets the status Rolled back. **Revert VM** and **Power on/off** are blocked while a run is active.
+* **Roll back production** on the Overview tab runs lane 4 for every production pool. **Roll back** on a pool row pushes a snapshot to that pool only (default the rollback snapshot N-1), with a logoff policy and start now or later. It has no stages and no run page; a run it relates to gets the status Rolled back. **Revert VM** and **Power on/off** are blocked while a run is active.
 * How it works: the dashboard never runs a stage inside a web request. It writes `state/<imageId>/run-request.json` and starts the `VDI-GI-Runner` scheduled task, which runs `Invoke-GIPipeline.ps1 -FromRequest` (it goes through every image). With `-LocalAdmin` the dashboard starts that process itself. There is no stop button: killing a run partway through a snapshot or push could leave vCenter or Horizon in a state nobody has looked at.
 
 ### Download all logs
@@ -343,14 +366,13 @@ Dashboard errors and every request are logged to `logs/dashboard_errors_*.log` a
 
 ## Safety behavior
 
-* Preflight stops the run if the golden VM is powered on, if a ticked package has no installer in the host installer folder (when one is set), or if any configured pool already has a push pending. It then takes the `pre-maint-<RunId>` safety snapshot, so a bad update pass can be reverted.
-* New snapshots are named `<Snapshots.NamePrefix> yy.MM.dd.HHmm` (default `Baseline 26.11.24.0131`).
-* Retention runs after a production push passes PostCheck, never before. It's report-only until you set `Snapshots.Prune = $true`; the Snapshot stage message and the run report list what it would remove.
-* In `Chain` mode (the default) the golden VM ends up as `Master > previous Baseline > production Baseline`. Older Baselines and the finished run's `pre-maint-*` snapshot are removed even though they sit under the production snapshot. vSphere merges a removed snapshot's changes into its child, so nothing in the image is lost. With `Keep = 2`, promoting `Baseline 26.11.24.0131` removes `Baseline 26.11.11.1340` and keeps `Baseline 26.11.20.1249` for rollback.
-* Retention never removes the root snapshot, snapshots it doesn't manage (names other than `<prefix> *`, `GI-*`, `pre-maint-*`), any snapshot a pool uses or has a push pending for, or the last-known-good. If any push is pending, or Horizon can't be read, it removes nothing.
-* Snapshots are removed one at a time, oldest first. After each one it checks `ConsolidationNeeded` and consolidates disks (timeout `Snapshots.ConsolidateTimeoutMin`), then re-reads Horizon to confirm every pool's image snapshot still resolves. If consolidation fails or a pool's snapshot stops resolving, it stops and reports an error. The report shows used space before and after, space freed, datastore free space and the remaining chain.
-* The Snapshot stage also consolidates first if vCenter flags the VM, and fails if that doesn't work, so a new Baseline never stacks on an unconsolidated disk. It warns when a datastore is below `Snapshots.MinFreeSpacePercent` free.
-* Horizon records the image by snapshot path, and removing a parent changes the path of its children. Test Chain mode in the lab first: promote, let retention remove the oldest Baseline, then confirm Resync and adding machines still work on the pool. `Tree` mode keeps the old behavior (never remove a parent of an in-use snapshot).
+* Preflight stops the run if the golden VM is powered on, if a ticked package has no installer in the host installer folder (when one is set), if any configured pool already has a push pending, or if another run's snapshot is still in testing (approve or reject it, or pick Fix forward or Redo).
+* New snapshots are named `<VM>_<yyyy-MM>_sealed`; a second seal in a month gets `-2`, a fix forward `.1` under its parent. They're taken with the VM off and without memory or quiescing, so the delta stays small and the push clean.
+* Cleanup is report-only until you set `Snapshots.Prune = $true`; the Snapshot stage message and the run report list what it would remove. The Overview tags those snapshots *Outside retention*.
+* Cleanup never removes the root snapshot, snapshots it doesn't manage, any snapshot a pool uses or has a push pending for (with `Snapshots.ProtectAncestors`, nor any parent of a pending push), the production snapshot, the rollback point, a snapshot in testing, or one tagged rolled back. If any push is pending, or Horizon can't be read, it removes nothing.
+* Snapshots are removed one at a time, oldest first. After each one it checks `ConsolidationNeeded` and consolidates disks (timeout `Snapshots.ConsolidateTimeoutMin`), then re-reads Horizon to confirm every pool's image snapshot still resolves. If consolidation fails or a pool's snapshot stops resolving, it stops, reports an error and emails the report. The report shows used space before and after, space freed, datastore free space and the remaining chain.
+* The Snapshot stage also consolidates first if vCenter flags the VM, and fails if that doesn't work, so a new seal never stacks on an unconsolidated disk. It warns when a datastore is below `Snapshots.MinFreeSpacePercent` free.
+* Horizon records the image by snapshot path, and removing a parent changes the path of its children. Test cleanup in the lab first: promote, let cleanup remove N-2, then confirm Resync and adding machines still work on the pool.
 * When the snapshot chain gets deeper than `Snapshots.MaxChainDepth`, the report warns you. Plan a new golden image generation (a full clone of the VM) instead.
 * Promotion schedules the pools one after another. If one fails, the pools already scheduled in that promotion are cancelled.
 * `Promotion.AutoPromote` is `$false` by default, so a person has to approve every run.

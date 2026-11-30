@@ -19,6 +19,7 @@ function Get-GIRunStatusSpec {
         'Succeeded' { @{ Text = 'Succeeded'; Variant = 'ok' } }
         'Failed' { @{ Text = 'Failed'; Variant = 'bad' } }
         'Rejected' { @{ Text = 'Rejected'; Variant = 'bad' } }
+        'TestFailed' { @{ Text = 'Test failed'; Variant = 'bad' } }
         'RolledBack' { @{ Text = 'Rolled back'; Variant = 'warn' } }
         default { @{ Text = $(if ($Status) { $Status } else { 'Pending' }); Variant = 'idle' } }
     }
@@ -266,9 +267,12 @@ function New-GIRunPage {
     $runOpts = Get-GIValue $run 'options' $null
     $optBits = @()
     if ([bool](Get-GIValue $runOpts 'forceReinstall' $false)) { $optBits += 'force reinstall' }
-    if ([bool](Get-GIValue $runOpts 'skipSafetySnapshot' $false)) { $optBits += 'no pre-maint snapshot' }
+    $ffFrom = [string](Get-GIValue $runOpts 'fixForwardFrom' '')
+    if ($ffFrom) { $optBits += "fix forward from run $ffFrom" }
     $startHtml = ''
     if ($startSnapName) { $startHtml += "<div><dt>Started from</dt><dd class=""mono"">$(ConvertTo-GIHtml $startSnapName)</dd></div>" }
+    $drift = Get-GIValue $run 'drift' $null
+    if ($drift -and (Get-GIValue $drift 'name' '')) { $startHtml += "<div><dt>Drift</dt><dd><span class=""mono"">$(ConvertTo-GIHtml ([string](Get-GIValue $drift 'name' '')))</span> $(New-GIChip -Text 'Changed outside the pipeline' -Variant warn)</dd></div>" }
     if ($optBits) { $startHtml += "<div><dt>Run options</dt><dd>$(ConvertTo-GIHtml ($optBits -join ', '))</dd></div>" }
     $summaryHtml = "<section class=""card""><dl class=""summary""><div><dt>Guest VM</dt><dd>$(ConvertTo-GIHtml $Summary.vm)<span data-live=""power""></span></dd></div><div><dt>Started</dt><dd>$(Format-GIDate $run.createdAt)</dd></div><div><dt>Elapsed</dt><dd aria-hidden=""true""$startAttr><span data-elapsed>$(ConvertTo-GITimeSpanText $run.createdAt $elapsedEnd)</span>$paused</dd></div><div><dt>Snapshot</dt><dd>$snap</dd></div>$startHtml</dl></section>"
     $progress = New-GIRunProgressHtml -Run $run -Steps $steps
@@ -282,12 +286,31 @@ function New-GIRunPage {
         $btnHtml = ''
         if ($Ctx.IsAdmin) {
             $stepIdx = if ($f) { [array]::IndexOf($steps, $f) + 1 } else { 1 }
-            $btnHtml = "<div class=""btnrow"">$(New-GIButton -Label 'Retry from this step' -Variant dangerline -OpensDialog 'dlg-retry')$(New-GIButton -Label 'Start a new run' -OpensDialog "dlg-start-$($Summary.id)")</div><p class=""muted small"">A new run first reverts the VM to the safety snapshot taken at the start of this run.</p>"
+            $btnHtml = "<div class=""btnrow"">$(New-GIButton -Label 'Retry from this step' -Variant dangerline -OpensDialog 'dlg-retry')$(New-GIButton -Label 'Start a new run' -OpensDialog "dlg-start-$($Summary.id)")</div><p class=""muted small"">A new run starts from the production snapshot.</p>"
             $stepInput = if ($f) { "<input type=""hidden"" name=""step"" value=""$(ConvertTo-GIHtml $f.id)"">" } else { '' }
             $dialogs += New-GIModal -Id 'dlg-retry' -Title "Retry from ${label}?" -BodyHtml "<p>The run continues from $(if ($f) { "step $stepIdx" } else { ConvertTo-GIHtml $label }). Steps that already succeeded keep their results and do not run again.</p>$stepInput" -ConfirmLabel 'Retry from this step' -Api "POST /api/images/$id/runs/$rid/retry"
             $dialogs += New-GIStartRunDialog -Summary $Summary
         }
-        $alert = "<div class=""alert"" role=""alert"" data-region=""alert""><strong>Failed at $(ConvertTo-GIHtml $label)</strong> $(Format-GIDate $run.updatedAt). <a href=""#failed"">Jump to log</a><p>The installer exited with an error. The guest VM is still powered on with the installer files in place.$fixLine</p>$btnHtml</div>"
+        $vmLine = if ([bool](Get-GIValue $run 'revertedOnFailure' $false)) { "Guest logs were collected, then the golden VM was powered off and reverted to $(ConvertTo-GIHtml $startSnapName). Retrying starts Maintain over from there." }
+                  elseif ([string]$run.currentStage -eq 'Maintain') { 'The golden VM was left as it is for inspection.' } else { '' }
+        $alert = "<div class=""alert"" role=""alert"" data-region=""alert""><strong>Failed at $(ConvertTo-GIHtml $label)</strong> $(Format-GIDate $run.updatedAt). <a href=""#failed"">Jump to log</a><p>$vmLine$fixLine</p>$btnHtml</div>"
+    }
+    if ($run.status -eq 'TestFailed') {
+        $tf = Get-GIValue $run 'testFailed' $null
+        $res = Get-GIValue $tf 'resolution' $null
+        $poolLine = [string](Get-GIValue $tf 'testPool' '')
+        $btnHtml = ''
+        if ($res) {
+            $rid2 = ConvertTo-GIHtml ([string](Get-GIValue $res 'runId' ''))
+            $btnHtml = "<p>$(if ([string](Get-GIValue $res 'action' '') -eq 'FixForward') { 'Fixed forward' } else { 'Redone' }) in run <a class=""mono"" href=""/images/$id/runs/$rid2"">$rid2</a>.</p>"
+        } elseif ($Ctx.IsAdmin) {
+            $btnHtml = "<div class=""btnrow"">$(New-GIButton -Label 'Fix forward from this snapshot' -Variant pri -OpensDialog 'dlg-fixforward')$(New-GIButton -Label 'Redo from production' -Variant dangerline -OpensDialog 'dlg-redo')</div>"
+            $snapH = "<span class=""mono"">$(ConvertTo-GIHtml $snapName)</span>"
+            $frBox = '<div class="field"><label><input type="checkbox" name="forceReinstall" value="on"> Force reinstall of the selected packages</label></div>'
+            $dialogs += New-GIModal -Id 'dlg-fixforward' -Title 'Fix forward?' -ConfirmLabel 'Start fix forward' -Api "POST /api/images/$id/runs/$rid/fixforward" -Then reload -BodyHtml "<p>A new run reverts the golden VM to $snapH, applies your fix (updated settings, installers or fix scripts), seals it again and snapshots it as the next point release under it. That snapshot is retested on the test pool before production sees it. $snapH is removed by the cleanup once nothing uses it.</p>$frBox"
+            $dialogs += New-GIModal -Id 'dlg-redo' -Title 'Redo from production?' -ConfirmLabel 'Redo' -ConfirmVariant danger -Api "POST /api/images/$id/runs/$rid/redo" -Then reload -BodyHtml "<p>$snapH is abandoned and the cleanup removes it. A new run reverts the golden VM to the production snapshot and patches it from scratch.</p>"
+        }
+        $alert = "<div class=""alert"" role=""alert"" data-region=""alert""><strong>The test pool failed validation</strong> $(Format-GIDate $run.updatedAt). <a href=""#failed"">Jump to checks</a><p>$(ConvertTo-GIHtml $poolLine). The new snapshot is kept so you can fix forward from it.</p>$btnHtml</div>"
     }
     $approval = New-GIApprovalPanelHtml -Detail $Detail -Summary $Summary -Ctx $Ctx
     # Succeeded block

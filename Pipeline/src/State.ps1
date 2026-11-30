@@ -72,9 +72,9 @@ function New-GIRun {
         currentStage   = $null
         progress       = ''
         stages         = $stages
-        safetySnapshot = $null
         startSnapshot  = $null
-        options        = [ordered]@{ startSnapshot = $null; skipSafetySnapshot = $false; forceReinstall = $false }
+        drift          = $null
+        options        = [ordered]@{ startSnapshot = $null; forceReinstall = $false; fixForwardFrom = $null }
         retention      = $null
         snapshot       = $null
         validation     = [ordered]@{ passed = $false; checks = @() }
@@ -118,17 +118,17 @@ function Set-GIRunOptions {
         [Parameter(Mandatory)] [hashtable] $Config,
         [Parameter(Mandatory)] $Run,
         [string] $StartSnapshot,
-        [switch] $SkipSafetySnapshot,
-        [switch] $ForceReinstall
+        [switch] $ForceReinstall,
+        [string] $FixForwardFrom
     )
     $cur = [ordered]@{
-        startSnapshot      = [string](Get-GIRunOption -Run $Run -Name 'startSnapshot' -Default '')
-        skipSafetySnapshot = [bool](Get-GIRunOption -Run $Run -Name 'skipSafetySnapshot' -Default $false)
-        forceReinstall     = [bool](Get-GIRunOption -Run $Run -Name 'forceReinstall' -Default $false)
+        startSnapshot  = [string](Get-GIRunOption -Run $Run -Name 'startSnapshot' -Default '')
+        forceReinstall = [bool](Get-GIRunOption -Run $Run -Name 'forceReinstall' -Default $false)
+        fixForwardFrom = [string](Get-GIRunOption -Run $Run -Name 'fixForwardFrom' -Default '')
     }
     if ($PSBoundParameters.ContainsKey('StartSnapshot')) { $cur.startSnapshot = $StartSnapshot }
-    if ($SkipSafetySnapshot) { $cur.skipSafetySnapshot = $true }
     if ($ForceReinstall) { $cur.forceReinstall = $true }
+    if ($PSBoundParameters.ContainsKey('FixForwardFrom')) { $cur.fixForwardFrom = $FixForwardFrom }
     $obj = [pscustomobject]$cur
     if ($Run.PSObject.Properties['options']) { $Run.options = $obj } else { $Run | Add-Member -NotePropertyName options -NotePropertyValue $obj }
     Save-GIRun -Config $Config -Run $Run
@@ -316,11 +316,18 @@ function Set-GIStep {
 }
 
 function Get-GILastKnownGood {
+    # The production snapshot (state/snapshots.json 'prod'), in the shape callers used before the state file existed
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
+    $s = Get-GISnapshotState -Config $Config
+    if (-not $s.prod) { return $null }
+    $at = $null
     $path = Join-Path $Config.Paths.State 'lastKnownGood.json'
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-    Read-GIJsonFile -Path $path
+    if (Test-Path -LiteralPath $path) {
+        $f = Read-GIJsonFile -Path $path
+        if ($f.PSObject.Properties['promotedAt'] -and [string]$f.snapshotName -eq [string]$s.prod.name) { $at = $f.promotedAt }
+    }
+    [pscustomobject]@{ goldenVm = $Config.GoldenImage.VmName; snapshotId = $s.prod.id; snapshotName = $s.prod.name; runId = $s.prod.runId; promotedAt = $at }
 }
 
 function Set-GILastKnownGood {
@@ -337,4 +344,5 @@ function Set-GILastKnownGood {
         promotedAt   = (Get-Date).ToString('o')
     }
     Write-GIJsonAtomic -Path (Join-Path $Config.Paths.State 'lastKnownGood.json') -InputObject $lkg
+    $null = Set-GIPromotedSnapshot -Config $Config -Run $Run
 }

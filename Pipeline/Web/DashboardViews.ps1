@@ -53,6 +53,7 @@ function Get-GIStatusClass {
         'Completed' { 'st-ok' }
         'Failed' { 'st-bad' }
         'Rejected' { 'st-bad' }
+        'TestFailed' { 'st-bad' }
         'Cancelled' { 'st-bad' }
         'AwaitingApproval' { 'st-wait' }
         'Scheduled' { 'st-sched' }
