@@ -92,6 +92,8 @@ Describe 'Invoke-GIStage' {
 
 Describe 'Invoke-GIStagePreflight' {
     BeforeEach {
+        InModuleScope VDI-GIPipeline { function script:Get-Snapshot { param($VM, $Name, $ErrorAction) } }
+        Mock -ModuleName VDI-GIPipeline Get-Snapshot { }
         Mock -ModuleName VDI-GIPipeline Get-GIHorizonBaseImage { [pscustomobject]@{ BaseVm = [pscustomobject]@{ id = 'bvm-1' } } }
         Set-ModVar Pools @(
             (New-TestPool -Id 'p-t' -Name 'TST-W11')
@@ -723,6 +725,31 @@ Describe 'Invoke-GIStageMaintain' {
         $r.Data.actions | Should -Be @('VmTools', 'Horizon')
         $r.Data.manifest.Horizon | Should -Be '2512.0.0'
         $run.safetySnapshot.name | Should -Be "pre-maint-$($run.runId)"
+    }
+
+    Context 'CopyScript writes the guest settings file' {
+        BeforeEach {
+            InModuleScope VDI-GIPipeline { function script:Copy-VMGuestFile { param($Source, $Destination, $VM, [switch] $LocalToGuest, $GuestCredential, [switch] $Force, $ErrorAction) } }
+            Mock -ModuleName VDI-GIPipeline Copy-VMGuestFile { }
+            Set-ModVar Scripts ([System.Collections.Generic.List[string]]::new())
+            Mock -ModuleName VDI-GIPipeline Invoke-GIGuestScript { $global:GITestCtx.Scripts.Add($ScriptText); [pscustomobject]@{ ScriptOutput = 'INFO: No action'; ExitCode = 0 } }
+            Set-Content -LiteralPath (Join-Path (Split-Path $cfg.Root -Parent) 'VDI-GoldenImage.ps1') -Value '# guest script'
+            $cfg.GoldenImage.CopyScript = $true
+        }
+        # Regression: run 20261130-084725 wrote the literal text 'System.String[]' into the .config
+        It 'writes each setting line, not the array type name (<count> line(s))' -ForEach @(
+            @{ count = 1; gs = @{ DemConfigPath = '\\fs\dem$\general' } }
+            @{ count = 3; gs = @{ AppVolManager = @('avm1', 'avm2'); AppVolEnforceSSLVal = $false; DemConfigPath = '\\fs\dem$\general' } }
+        ) {
+            $cfg.GoldenImage.GuestScript = $gs
+            $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+            $write = @($global:GITestCtx.Scripts | Where-Object { $_ -like '*WriteAllText*' })
+            $write.Count | Should -Be 1
+            $write[0] | Should -Not -Match 'System\.(String|Object)\[\]'
+            $write[0] | Should -Match 'DemConfigPath = "\\\\fs\\dem\$\\general"'
+            if ($count -eq 3) { $write[0] | Should -Match 'AppVolManager = @\("avm1", "avm2"\)' }
+            (Steps | Where-Object id -eq 'CopyScript').message | Should -Match "wrote $count setting"
+        }
     }
 
     It 'reverts to the chosen start snapshot before taking the safety snapshot' {

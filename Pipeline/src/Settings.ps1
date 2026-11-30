@@ -88,12 +88,12 @@ $script:GISettingsSchema = [ordered]@{
             @{ Key = 'AppVolDisableSpoolerRestart'; Label = 'Stop App Volumes restarting the print spooler'; Type = 'bool'; Default = $true }
             @{ Key = 'AppVolMaxDelayTimeOutS'; Label = 'Manager response timeout (s)'; Type = 'int'; Min = 0; Max = 3600; Default = 30
                Help = '0 waits forever; the agent default is 300.' }
-            @{ Key = 'DemConfigPath'; Label = 'DEM configuration share'; Type = 'string'; Help = 'UNC path of the Dynamic Environment Manager config share, e.g. \\server\share\general. Blank installs DEM without one.' }
+            @{ Key = 'DemConfigPath'; Label = 'DEM configuration share'; Type = 'string'; Default = ''; Help = 'UNC path of the Dynamic Environment Manager config share, e.g. \\server\share\general. Blank installs DEM without one.' }
             @{ Key = 'HorizonAgentExecScriptTimeout'; Label = 'ClonePrep script timeout (ms)'; Type = 'int'; Min = 2000; Max = 600000; Default = 90000
                Help = 'How long instant-clone customization scripts may run. The agent default is 2000.' }
             @{ Key = 'HorizonAgentAddLocal'; Label = 'Horizon Agent features to install'; Type = 'string'; Default = 'ALL'; Group = 'Advanced'
                Help = 'ADDLOCAL value: ALL or a comma-separated feature list.' }
-            @{ Key = 'HorizonAgentRemove'; Label = 'Horizon Agent features to remove'; Type = 'string'; Group = 'Advanced'
+            @{ Key = 'HorizonAgentRemove'; Label = 'Horizon Agent features to remove'; Type = 'string'; Default = ''; Group = 'Advanced'
                Help = 'REMOVE value, used with ALL. Comma-separated, no spaces.' }
             @{ Key = 'DelPerfTrackerDesktopIcon'; Label = 'Remove the Performance Tracker desktop icon'; Type = 'bool'; Default = $true; Group = 'Advanced' }
         )
@@ -327,7 +327,7 @@ function Get-GIGuestScriptConfigLines {
             }
         }
     }
-    return , $lines.ToArray()
+    return $lines.ToArray()
 }
 
 function Get-GISettingsSection {
@@ -357,7 +357,7 @@ function Get-GISettingsSection {
     # The Packages page shows which installers are in the host folder (a local directory read)
     if ($Section -eq 'Packages') { $result.Installers = Get-GIInstallerStatus -Config $Config }
     # The Guest script page previews the file written to the guest
-    if ($Section -eq 'GuestScript') { $result.Preview = Get-GIGuestScriptConfigLines -Config $Config }
+    if ($Section -eq 'GuestScript') { $result.Preview = @(Get-GIGuestScriptConfigLines -Config $Config) }
     return $result
 }
 
