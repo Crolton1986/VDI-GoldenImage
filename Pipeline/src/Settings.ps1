@@ -44,7 +44,9 @@ $script:GISettingsSchema = [ordered]@{
             @{ Key = 'Server'; Label = 'Manager (FQDN)'; Type = 'string'; Required = $true }
             @{ Key = 'CredentialSecret'; Label = 'Credential'; Type = 'secret' }
             @{ Key = 'SkipCertificateCheck'; Label = 'Skip certificate check'; Type = 'bool'; Warning = 'Disables TLS certificate validation for this server.' }
-            @{ Key = 'TestPackages'; Label = 'Test packages'; Type = 'list'; Help = 'One package name per line; assigned to the test pool computer OU.' }
+            @{ Key = 'TestPackages'; Label = 'Test packages'; Type = 'list'; Help = 'One package name per line. How they are checked depends on Package assignment below.' }
+            @{ Key = 'AssignmentMode'; Label = 'Package assignment'; Type = 'enum'; Values = @('User', 'Computer'); Default = 'User'
+               Help = 'User: packages are assigned to users or groups and attach at login, so Validate checks the agent and its Manager settings instead of an attachment. Computer: packages are assigned to the test pool computer OU and attach at machine start, so Validate expects each one attached.' }
             @{ Key = 'Endpoints.Session'; Label = 'Session endpoint'; Type = 'string'; Pattern = '^/'; Group = 'Advanced'; Help = 'API paths differ between App Volumes releases. Must start with /. Default: /app_volumes/sessions. Test connection tries the other known path on a 404 and tells you which one worked.' }
             @{ Key = 'Endpoints.OnlineEntities'; Label = 'Online entities endpoint'; Type = 'string'; Pattern = '^/'; Group = 'Advanced'; Help = 'Default: /app_volumes/online_entities' }
             @{ Key = 'Endpoints.Attachments'; Label = 'Attachments endpoint'; Type = 'string'; Pattern = '^/'; Group = 'Advanced'; Help = 'Default: /app_volumes/app_attachments (not /cv_api/..., which returns 404 on 4.x).' }
@@ -127,6 +129,8 @@ $script:GISettingsSchema = [ordered]@{
             @{ Key = 'GuestSampleCount'; Label = 'Machines sampled'; Type = 'int'; Min = 0; Max = 20; Required = $true; Help = 'Guest-level checks run on this many test machines (0 = none).' }
             @{ Key = 'RequiredServices'; Label = 'Required services'; Type = 'list'; Help = 'Windows service names that must be running, one per line.' }
             @{ Key = 'MachineReadyTimeoutMin'; Label = 'Machine ready timeout (min)'; Type = 'int'; Min = 5; Max = 600; Required = $true }
+            @{ Key = 'AgentReadyTimeoutMin'; Label = 'Guest and agent ready timeout (min)'; Type = 'int'; Min = 1; Max = 60; Default = 10; Required = $true
+               Help = 'A machine can show AVAILABLE before VMware Tools guest operations and the App Volumes agent are ready. The guest and App Volumes checks retry for this long before they fail.' }
             @{ Key = 'StuckMachineGraceMin'; Label = 'Stuck machine grace (min)'; Type = 'int'; Min = 0; Max = 120; Default = 10; Required = $true
                Help = 'How long a test clone may sit in AGENT_UNREACHABLE or ERROR before it counts as stuck.' }
             @{ Key = 'AutoRecreateStuckMachines'; Label = 'Recreate stuck test machines'; Type = 'bool'; Default = $true

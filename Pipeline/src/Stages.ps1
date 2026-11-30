@@ -246,6 +246,15 @@ function Invoke-GIStagePreflight {
     }
     $img = Get-GIHorizonBaseImage -Config $Config
 
+    # Say which snapshot this run starts from (the operator can choose another one with the Start snapshot option)
+    $curSnap = @(Get-Snapshot -VM $vm -ErrorAction SilentlyContinue | Where-Object { $_.IsCurrent }) | Select-Object -First 1
+    $wanted = [string](Get-GIRunOption -Run $Run -Name 'startSnapshot' -Default '')
+    if ($curSnap) {
+        Set-GIRunField -Run $Run -Name 'startSnapshot' -Value ([pscustomobject]@{ id = [string]$curSnap.Id; name = [string]$curSnap.Name })
+        Save-GIRun -Config $Config -Run $Run
+        Write-GILog -Config $Config -RunId $Run.runId -Message "Golden VM is on snapshot '$($curSnap.Name)'$(if ($wanted) { "; this run will start from '$wanted'" } else { '' })"
+    }
+
     $poolNames = @($Config.Pools.Test.Name) + @($Config.Pools.Production | ForEach-Object { $_.Name })
     $pools = @{}
     foreach ($n in $poolNames) {
@@ -264,13 +273,15 @@ function Get-GIMaintainStepPlan {
     # Ordered Maintain steps for this config. Resumable steps are skipped on resume when they already succeeded;
     # the others run on every attempt (power on, copy files) or depend on everything before them (reboot onward).
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [hashtable] $Config)
+    param([Parameter(Mandatory)] [hashtable] $Config, $Run = $null)
     $gi = $Config.GoldenImage
+    $startSnap = if ($Run) { [string](Get-GIRunOption -Run $Run -Name 'startSnapshot' -Default '') } else { '' }
     $actions = @(@(Get-GIConfigValue $Config 'GoldenImage.Actions' @()) | Where-Object { $_ })
     $wuOn = [bool](Get-GIConfigValue $Config 'GoldenImage.WindowsUpdate.Enabled' $true)
     $hasInstallers = [bool](Resolve-GIInstallerSourceDir -Config $Config)
     $plan = [System.Collections.Generic.List[object]]::new()
     $add = { param($Id, $Label, $Resumable, $Applies = $true, $SkipReason = '') $plan.Add([pscustomobject]@{ Id = $Id; Label = $Label; Resumable = $Resumable; Applies = $Applies; SkipReason = $SkipReason }) }
+    & $add 'RevertToStart' 'Revert to start snapshot' $true ([bool]$startSnap) 'No start snapshot chosen for this run'
     & $add 'RevertFailedRun' 'Revert failed run' $true
     & $add 'SafetySnapshot' 'Safety snapshot' $true
     & $add 'RemoveFailedRunSnapshots' 'Remove failed-run snapshots' $true
@@ -354,10 +365,10 @@ function Invoke-GIStageMaintain {
     # A revert since the earlier attempt started throws away its work: resume isn't safe
     $prev = @(Get-GIStepList -Run $Run)
     $resumeFrom = $FromStep
-    $snapSteps = @('RevertFailedRun', 'SafetySnapshot', 'RemoveFailedRunSnapshots')
-    $earliest = @($prev | Where-Object { $_.startedAt -and $_.id -ne 'RevertFailedRun' } | ForEach-Object { [datetime]$_.startedAt } | Sort-Object) | Select-Object -First 1
+    $snapSteps = @('RevertToStart', 'RevertFailedRun', 'SafetySnapshot', 'RemoveFailedRunSnapshots')
+    $earliest = @($prev | Where-Object { $_.startedAt -and $_.id -notin 'RevertFailedRun', 'RevertToStart' } | ForEach-Object { [datetime]$_.startedAt } | Sort-Object) | Select-Object -First 1
     # Our own revert to a failed run's snapshot isn't a reason to restart
-    $ownRevert = @($prev | Where-Object { $_.id -eq 'RevertFailedRun' -and $_.status -eq 'Succeeded' -and $_.endedAt -and $_.message -like 'Reverted to*' }) | Select-Object -First 1
+    $ownRevert = @($prev | Where-Object { $_.id -in 'RevertFailedRun', 'RevertToStart' -and $_.status -eq 'Succeeded' -and $_.endedAt -and $_.message -like 'Reverted to*' }) | Select-Object -First 1
     if ($earliest -and $ownRevert) {
         $after = ([datetime]$ownRevert.endedAt).AddMinutes(1)
         if ($earliest -lt $after) { $earliest = $after }
@@ -376,7 +387,7 @@ function Invoke-GIStageMaintain {
             $resumeFrom = 'SafetySnapshot'
         }
     }
-    $plan = Get-GIMaintainStepPlan -Config $Config
+    $plan = Get-GIMaintainStepPlan -Config $Config -Run $Run
     $startAt = Initialize-GIMaintainSteps -Config $Config -Run $Run -Plan $plan -ResumeFrom $resumeFrom
     if ($startAt) { Write-GILog -Config $Config -RunId $Run.runId -Message "Maintain resuming at step '$((Get-GIStep -Run $Run -Id $startAt).label)'" }
     # When any step fails, pull the guest logs while the guest is still on and untouched (best effort, never throws)
@@ -393,6 +404,28 @@ function Invoke-GIStageMaintain {
 
     $cleanup = [bool](Get-GIConfigValue $Config 'Snapshots.CleanupFailedRuns' $true)
 
+    & $step 'RevertToStart' {
+        # The operator picked where this run starts from: put the VM there before anything else touches it
+        $want = [string](Get-GIRunOption -Run $Run -Name 'startSnapshot' -Default '')
+        $ctx.vm = Get-VM -Id $ctx.vm.Id
+        if ($ctx.vm.PowerState -ne 'PoweredOff') { throw "Golden VM is $($ctx.vm.PowerState); power it off before reverting to '$want'." }
+        $all = @(Get-Snapshot -VM $ctx.vm -ErrorAction Stop)
+        $hits = @($all | Where-Object { $_.Name -eq $want -or [string]$_.Id -eq $want })
+        if ($hits.Count -eq 0) { throw "Start snapshot '$want' not found on $($ctx.vm.Name). Snapshots: $((@($all | ForEach-Object { $_.Name }) -join ', '))." }
+        if ($hits.Count -gt 1) { throw "More than one snapshot on $($ctx.vm.Name) is named '$want'; rename one or use its id." }
+        $target = $hits[0]
+        if ($target.IsCurrent) { $msg = "Already on $($target.Name)" }
+        else {
+            Set-VM -VM $ctx.vm -Snapshot $target -Confirm:$false -ErrorAction Stop | Out-Null
+            $ctx.vm = Get-VM -Id $ctx.vm.Id
+            Write-GILog -Config $Config -RunId $Run.runId -Level Warn -Message "Reverted golden VM to '$($target.Name)' as chosen for this run."
+            $msg = "Reverted to $($target.Name)"
+        }
+        Set-GIRunField -Run $Run -Name 'startSnapshot' -Value ([pscustomobject]@{ id = [string]$target.Id; name = [string]$target.Name })
+        Save-GIRun -Config $Config -Run $Run
+        $msg
+    }
+
     & $step 'RevertFailedRun' {
         $fr = Get-GIFailedRunSnapshotPlan -Config $Config -Run $Run -VM $ctx.vm
         if (-not $fr.RevertTo) { return "Nothing to revert: the VM isn't on a failed run's safety snapshot" }
@@ -407,6 +440,15 @@ function Invoke-GIStageMaintain {
     }
 
     & $step 'SafetySnapshot' {
+        if ([bool](Get-GIRunOption -Run $Run -Name 'skipSafetySnapshot' -Default $false)) {
+            # The snapshot the VM is on becomes the revert point; it isn't a pre-maint-* name, so cleanup never removes it
+            $cur = @(Get-Snapshot -VM $ctx.vm -ErrorAction SilentlyContinue | Where-Object { $_.IsCurrent }) | Select-Object -First 1
+            if (-not $cur) { return 'Skipped by run option; the VM has no snapshot, so there is nothing to revert to' }
+            $Run.safetySnapshot = [pscustomobject]@{ id = [string]$cur.Id; name = [string]$cur.Name; adopted = $true }
+            if (-not (Get-GIRunProp $Run 'startSnapshot')) { Set-GIRunField -Run $Run -Name 'startSnapshot' -Value ([pscustomobject]@{ id = [string]$cur.Id; name = [string]$cur.Name }) }
+            Save-GIRun -Config $Config -Run $Run
+            return "Skipped by run option; revert point is $($cur.Name)"
+        }
         $existing = $Run.safetySnapshot
         # By id: a name can repeat (older versions took a second pre-maint with the same name on retry)
         $snap = if ($existing -and $existing.id) { Get-Snapshot -VM $ctx.vm -ErrorAction SilentlyContinue | Where-Object { [string]$_.Id -eq [string]$existing.id } | Select-Object -First 1 }
@@ -463,8 +505,14 @@ function Invoke-GIStageMaintain {
         $cfgPath = ($gi.ScriptPathInGuest -replace '\.ps1$', '.ps1.config')
         if ($lines.Count) {
             $text = ($lines -join "`r`n").Replace("'", "''")
-            Invoke-GIGuestScript -VM $ctx.vm -Credential $cred -ScriptText "Set-Content -LiteralPath '$cfgPath' -Value '$text' -Encoding UTF8" | Out-Null
-            return "Copied script to $dir; wrote $($lines.Count) setting(s) to $(Split-Path $cfgPath -Leaf)"
+            # No byte-order mark: Windows PowerShell's UTF8 encoding would put one in front of the first setting name
+            Invoke-GIGuestScript -VM $ctx.vm -Credential $cred -ScriptText "[System.IO.File]::WriteAllText('$cfgPath', '$text', (New-Object System.Text.UTF8Encoding(`$false)))" | Out-Null
+            Write-GILog -Config $Config -RunId $Run.runId -Message "Guest script settings written to ${cfgPath}: $($lines -join ' | ')"
+            # Load the file once in the guest: a name or value the script rejects is reported now, not after an hour of installs
+            $chk = Invoke-GIGuestScript -VM $ctx.vm -Credential $cred -ScriptText "& '$($gi.ScriptPathInGuest)' -Action Exit -Unattended"
+            $bad = @(([string]$chk.ScriptOutput) -split "`r?`n" | Where-Object { $_ -match 'Config file problem' } | ForEach-Object { $_.Trim() })
+            if ($bad.Count) { throw "The guest script rejected its settings file ($cfgPath): $($bad -join '; ')" }
+            return "Copied script to $dir; wrote $($lines.Count) setting(s) to $(Split-Path $cfgPath -Leaf) and the script accepted them"
         }
         # Nothing set: remove a config left by an earlier run so the script's own defaults apply
         Invoke-GIGuestScript -VM $ctx.vm -Credential $cred -ScriptText "Remove-Item -LiteralPath '$cfgPath' -Force -ErrorAction SilentlyContinue" | Out-Null
@@ -774,13 +822,44 @@ function Test-GIPoolHealth {
 `$keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 `$apps = Get-ItemProperty `$keys -ErrorAction SilentlyContinue
 `$ver = @{}; foreach(`$p in `$names.PSObject.Properties){ `$a = @(`$apps | Where-Object { `$_.DisplayName -like "*`$(`$p.Value)*" }) | Select-Object -First 1; `$ver[`$p.Name] = if(`$a){ [string]`$a.DisplayVersion } else { `$null } }
-@{ services = `$svc; versions = `$ver } | ConvertTo-Json -Compress
+`$av = @{ driver = 'Missing'; managers = @(); reachable = @{} }
+`$d = Get-Service -Name 'svdriver' -ErrorAction SilentlyContinue; if(`$d){ `$av.driver = [string]`$d.Status }
+`$rp = 'HKLM:\SYSTEM\CurrentControlSet\Services\svservice\Parameters'
+if(Test-Path `$rp){
+    `$pr = Get-ItemProperty `$rp -ErrorAction SilentlyContinue
+    `$av.managers = @(`$pr.PSObject.Properties | Where-Object { `$_.Name -match '^Manager\d*`$' -and `$_.Value } | ForEach-Object { [string]`$_.Value })
+}
+foreach(`$mg in `$av.managers){
+    `$h = (`$mg -replace '^[a-z]+://','' -split '[:/]')[0]; `$pt = 443
+    if(`$mg -match ':(\d+)\s*`$'){ `$pt = [int]`$Matches[1] }
+    try{ `$c = New-Object System.Net.Sockets.TcpClient; `$a = `$c.BeginConnect(`$h, `$pt, `$null, `$null); `$av.reachable[`$mg] = [bool](`$a.AsyncWaitHandle.WaitOne(5000) -and `$c.Connected); `$c.Close() }catch{ `$av.reachable[`$mg] = `$false }
+}
+@{ services = `$svc; versions = `$ver; av = `$av } | ConvertTo-Json -Compress -Depth 4
 "@
+        $avUserMode = [bool]($IncludeAppVolumes -and $script:GIAppVol -and (Get-GIConfigValue $Config 'AppVolumes.AssignmentMode' 'User') -ne 'Computer')
+        $expectedMgrs = @(@(Get-GIConfigValue $Config 'GoldenImage.GuestScript.AppVolManager' @()) | Where-Object { $_ })
+        # Looks are 30 s apart, so the window in minutes is also a count of attempts
+        $maxLooks = [math]::Max(1, [int][math]::Ceiling([int](Get-GIConfigValue $Config 'Validation.AgentReadyTimeoutMin' 10) * 2))
         foreach ($m in ($healthy | Select-Object -First $count)) {
+            # A machine can be AVAILABLE before guest operations work (vix error 1): wait for Tools and retry until the window ends
+            $looks = 0
+            $r = $null; $probeError = ''
+            while ($true) {
+                try {
+                    $vm = Get-VM -Name $m.name -ErrorAction Stop
+                    if (Get-Command -Name Wait-Tools -ErrorAction SilentlyContinue) { Wait-Tools -VM $vm -TimeoutSeconds 120 -ErrorAction Stop | Out-Null }
+                    $out = (Invoke-GIGuestScript -VM $vm -Credential $cred -ScriptText $probe).ScriptOutput
+                    $r = $out | ConvertFrom-Json
+                    break
+                } catch {
+                    $probeError = $_.Exception.Message
+                    if (++$looks -ge $maxLooks) { break }
+                    if ($Run) { Set-GIProgress -Config $Config -Run $Run -Message "Waiting for guest operations on $($m.name)" }
+                    Start-Sleep -Seconds 30
+                }
+            }
+            if (-not $r) { $checks.Add((New-GICheck 'Guest' 'Probe' $m.name $false $probeError)); continue }
             try {
-                $vm = Get-VM -Name $m.name -ErrorAction Stop
-                $out = (Invoke-GIGuestScript -VM $vm -Credential $cred -ScriptText $probe).ScriptOutput
-                $r = $out | ConvertFrom-Json
                 foreach ($s in $services) {
                     $st = [string]$r.services.$s
                     $checks.Add((New-GICheck 'Guest' "Service:$s" $m.name ($st -eq 'Running') $st))
@@ -789,6 +868,20 @@ function Test-GIPoolHealth {
                     if (-not $script:GIAgentDisplayNames.Contains($k) -or -not $Manifest[$k]) { continue }
                     $actual = [string]$r.versions.$k
                     $checks.Add((New-GICheck 'Guest' "Version:$k" $m.name ($actual -eq [string]$Manifest[$k]) "expected $($Manifest[$k]), found $actual"))
+                }
+                if ($avUserMode -and -not $r.PSObject.Properties['av']) {
+                    $checks.Add((New-GICheck 'AppVolumes' 'AgentDriver' $m.name $false 'the guest probe returned no App Volumes data'))
+                } elseif ($avUserMode) {
+                    # Packages attach at login, so check what the agent needs in order to attach, without a login
+                    $drv = [string]$r.av.driver
+                    $checks.Add((New-GICheck 'AppVolumes' 'AgentDriver' $m.name ($drv -eq 'Running') "svdriver $drv"))
+                    $found = @(@($r.av.managers) | ForEach-Object { (([string]$_ -replace '^[a-z]+://', '') -split '[:/]')[0].ToLowerInvariant() })
+                    $missingMgr = @($expectedMgrs | Where-Object { $found -notcontains ([string]$_).ToLowerInvariant() })
+                    $cfgOk = ($found.Count -gt 0) -and ($missingMgr.Count -eq 0)
+                    $cfgDetail = if ($cfgOk) { "Manager(s): $($found -join ', ')" } elseif ($found.Count -eq 0) { 'no Manager set in the agent registry' } else { "not set in the agent: $($missingMgr -join ', ')" }
+                    $checks.Add((New-GICheck 'AppVolumes' 'ManagerConfig' $m.name $cfgOk $cfgDetail))
+                    $unreach = @(@($r.av.reachable.PSObject.Properties) | Where-Object { -not $_.Value } | ForEach-Object { $_.Name })
+                    $checks.Add((New-GICheck 'AppVolumes' 'ManagerReachable' $m.name (($found.Count -gt 0) -and ($unreach.Count -eq 0)) $(if ($unreach.Count) { "can't connect to $($unreach -join ', ')" } else { 'reachable from the guest' })))
                 }
             } catch {
                 $checks.Add((New-GICheck 'Guest' 'Probe' $m.name $false $_.Exception.Message))
@@ -801,15 +894,40 @@ function Test-GIPoolHealth {
         # AVM response shapes vary by release; match each record's JSON text against the machine name
         # so the check doesn't depend on exact field names. Endpoints are set in config.
         try {
-            $online = @((Get-GIAppVolOnlineEntities -Config $Config).Entities)
-            $attach = @(Get-GIAppVolCollection (Invoke-GIAppVolApi -Path (Get-GIAppVolEndpoint -Config $Config -Name Attachments)))
-            $onlineText = @($online | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 })
-            $attachText = @($attach | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 })
+            # Computer-assigned packages attach at machine start; user-assigned ones attach at login, which an idle
+            # test clone never does, so in User mode only the agent's registration is checked here.
+            $computerMode = (Get-GIConfigValue $Config 'AppVolumes.AssignmentMode' 'User') -eq 'Computer'
             $packages = @(Get-GIConfigValue $Config 'AppVolumes.TestPackages' @())
+            $avMaxLooks = [math]::Max(1, [int][math]::Ceiling([int](Get-GIConfigValue $Config 'Validation.AgentReadyTimeoutMin' 10) * 2))
+            $avLooks = 0
+            # The agent registers with the Manager a little after the machine turns AVAILABLE: look again until it shows or the window ends
+            while ($true) {
+                $online = @((Get-GIAppVolOnlineEntities -Config $Config).Entities)
+                $onlineText = @($online | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 })
+                $attachText = @()
+                if ($computerMode -and $packages.Count) {
+                    $attach = @(Get-GIAppVolCollection (Invoke-GIAppVolApi -Path (Get-GIAppVolEndpoint -Config $Config -Name Attachments)))
+                    $attachText = @($attach | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 })
+                }
+                $pending = 0
+                foreach ($m in $healthy) {
+                    $short = [regex]::Escape(($m.name -split '\.')[0])
+                    if (-not ($onlineText | Where-Object { $_ -match "(?i)\b$short\b" })) { $pending++; continue }
+                    foreach ($pkg in $packages) {
+                        if (-not $computerMode) { break }
+                        $p = [regex]::Escape($pkg)
+                        if (-not ($attachText | Where-Object { $_ -match "(?i)\b$short\b" -and $_ -match "(?i)$p" })) { $pending++ }
+                    }
+                }
+                if ($pending -eq 0 -or ++$avLooks -ge $avMaxLooks) { break }
+                if ($Run) { Set-GIProgress -Config $Config -Run $Run -Message 'Waiting for the App Volumes agent to register with the Manager' }
+                Start-Sleep -Seconds 30
+            }
             foreach ($m in $healthy) {
                 $short = [regex]::Escape(($m.name -split '\.')[0])
                 $isOnline = [bool]($onlineText | Where-Object { $_ -match "(?i)\b$short\b" })
                 $checks.Add((New-GICheck 'AppVolumes' 'AgentOnline' $m.name $isOnline ($(if ($isOnline) { 'seen by App Volumes Manager' } else { 'not in online entities' }))))
+                if (-not $computerMode) { continue }
                 foreach ($pkg in $packages) {
                     $p = [regex]::Escape($pkg)
                     $hit = [bool]($attachText | Where-Object { $_ -match "(?i)\b$short\b" -and $_ -match "(?i)$p" })

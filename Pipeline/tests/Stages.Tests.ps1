@@ -355,6 +355,55 @@ Describe 'Test-GIPoolHealth -IncludeGuest' {
         Mock -ModuleName VDI-GIPipeline Invoke-GIGuestScript { [pscustomobject]@{ ScriptOutput = $global:GITestCtx.ProbeJson; ExitCode = 0 } }
     }
 
+    It 'retries the guest probe until it answers, then reports normally' {
+        $script:tries = 0
+        Mock -ModuleName VDI-GIPipeline Invoke-GIGuestScript {
+            $script:tries++
+            if ($script:tries -lt 3) { throw 'A general system error occurred: vix error codes = (1, 0).' }
+            [pscustomobject]@{ ScriptOutput = $global:GITestCtx.ProbeJson; ExitCode = 0 }
+        }
+        $r = Test-GIPoolHealth -Config $cfg -Run $run -PoolName 'TST-W11' -IncludeGuest
+        ($r | Where-Object { $_.category -eq 'Guest' -and $_.name -eq 'Probe' }) | Should -BeNullOrEmpty
+        ($r | Where-Object name -eq 'Service:wsnm').passed | Should -BeTrue
+    }
+
+    It 'fails the Probe check with the last error once the retry window is used up' {
+        Mock -ModuleName VDI-GIPipeline Invoke-GIGuestScript { throw 'vix error codes = (1, 0)' }
+        $r = Test-GIPoolHealth -Config $cfg -Run $run -PoolName 'TST-W11' -IncludeGuest
+        $c = $r | Where-Object { $_.category -eq 'Guest' -and $_.name -eq 'Probe' }
+        $c.passed | Should -BeFalse
+        $c.detail | Should -Match 'vix'
+    }
+
+    It 'checks the App Volumes agent instead of an attachment in User mode' {
+        InModuleScope VDI-GIPipeline { $script:GIAppVol = @{ BaseUri = 'x' } }
+        try {
+            $cfg.AppVolumes.AssignmentMode = 'User'
+            $cfg.GoldenImage.GuestScript = @{ AppVolManager = @('avm01.domain.local') }
+            Set-ModVar ProbeJson '{"services":{"wsnm":"Running","svservice":"Running"},"versions":{},"av":{"driver":"Running","managers":["avm01.domain.local:443"],"reachable":{"avm01.domain.local:443":true}}}'
+            Mock -ModuleName VDI-GIPipeline Get-GIAppVolOnlineEntities { @{ Entities = @(); Path = '/x'; Trail = @() } }
+            $r = Test-GIPoolHealth -Config $cfg -Run $run -PoolName 'TST-W11' -IncludeGuest -IncludeAppVolumes
+            ($r | Where-Object name -eq 'AgentDriver').passed | Should -BeTrue
+            ($r | Where-Object name -eq 'ManagerConfig').passed | Should -BeTrue
+            ($r | Where-Object name -eq 'ManagerReachable').passed | Should -BeTrue
+            @($r | Where-Object name -like 'Attached:*') | Should -BeNullOrEmpty
+        } finally { InModuleScope VDI-GIPipeline { $script:GIAppVol = $null } }
+    }
+
+    It 'fails ManagerConfig when a configured Manager is not set in the agent' {
+        InModuleScope VDI-GIPipeline { $script:GIAppVol = @{ BaseUri = 'x' } }
+        try {
+            $cfg.AppVolumes.AssignmentMode = 'User'
+            $cfg.GoldenImage.GuestScript = @{ AppVolManager = @('avm01.domain.local', 'avm02.domain.local') }
+            Set-ModVar ProbeJson '{"services":{},"versions":{},"av":{"driver":"Running","managers":["avm01.domain.local:443"],"reachable":{"avm01.domain.local:443":true}}}'
+            Mock -ModuleName VDI-GIPipeline Get-GIAppVolOnlineEntities { @{ Entities = @(); Path = '/x'; Trail = @() } }
+            $r = Test-GIPoolHealth -Config $cfg -Run $run -PoolName 'TST-W11' -IncludeGuest -IncludeAppVolumes
+            $c = $r | Where-Object name -eq 'ManagerConfig'
+            $c.passed | Should -BeFalse
+            $c.detail | Should -Match 'avm02'
+        } finally { InModuleScope VDI-GIPipeline { $script:GIAppVol = $null } }
+    }
+
     It 'reports service state per required service' {
         $r = Test-GIPoolHealth -Config $cfg -Run $run -PoolName 'TST-W11' -IncludeGuest
         ($r | Where-Object name -eq 'Service:svservice').passed | Should -BeFalse
@@ -424,9 +473,31 @@ Describe 'Test-GIPoolHealth -IncludeAppVolumes' {
             @{ Entities = @(Get-GIAppVolCollection $global:GITestCtx.OnlineResp); Path = '/cv_api/online_entities'; Trail = @() }
         }
         Set-ModVar AvThrow $false
+        # Attachments are only expected at machine start for computer-assigned packages
+        $cfg.AppVolumes.AssignmentMode = 'Computer'
     }
     AfterEach {
         InModuleScope VDI-GIPipeline { $script:GIAppVol = $null }
+    }
+
+    It 'does not expect an attachment in User mode (packages attach at login)' {
+        $cfg.AppVolumes.AssignmentMode = 'User'
+        Set-ModVar AttachResp ('{"data":[]}' | ConvertFrom-Json)
+        $r = Test-GIPoolHealth -Config $cfg -Run $run -PoolName 'TST-W11' -IncludeAppVolumes
+        ($r | Where-Object name -eq 'AgentOnline').passed | Should -BeTrue
+        @($r | Where-Object name -like 'Attached:*') | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName VDI-GIPipeline Invoke-GIAppVolApi -Times 0 -Exactly
+    }
+
+    It 'looks again for the agent before failing AgentOnline' {
+        $script:looks = 0
+        Mock -ModuleName VDI-GIPipeline Get-GIAppVolOnlineEntities {
+            $script:looks++
+            $resp = if ($script:looks -lt 3) { '{"online":{"records":[]}}' } else { '{"online":{"records":[{"computer_name":"TST-W11-1"}]}}' }
+            @{ Entities = @(Get-GIAppVolCollection ($resp | ConvertFrom-Json)); Path = '/x'; Trail = @() }
+        }
+        $r = Test-GIPoolHealth -Config $cfg -Run $run -PoolName 'TST-W11' -IncludeAppVolumes
+        ($r | Where-Object name -eq 'AgentOnline').passed | Should -BeTrue
     }
 
     It 'passes AgentOnline and Attached when the machine and package are present' {
@@ -644,7 +715,7 @@ Describe 'Invoke-GIStageMaintain' {
     It 'runs every step in order on a fresh run and records them' {
         $r = Invoke-GIStageMaintain -Config $cfg -Run $run
         @($global:GITestCtx.Calls) | Should -Be @('Start', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Exit', 'Cleanup', 'Finalize')
-        (Steps).id | Should -Be @('RevertFailedRun', 'SafetySnapshot', 'RemoveFailedRunSnapshots', 'PowerOn', 'CopyScript', 'CopyInstallers', 'StartWatcher', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Manifest', 'CollectGuestLogs', 'CleanupGuest', 'Finalize', 'PowerOff')
+        (Steps).id | Should -Be @('RevertToStart', 'RevertFailedRun', 'SafetySnapshot', 'RemoveFailedRunSnapshots', 'PowerOn', 'CopyScript', 'CopyInstallers', 'StartWatcher', 'EnableUpdates', 'WindowsUpdate', 'Pkg:VmTools', 'Pkg:Horizon', 'Reboot', 'Manifest', 'CollectGuestLogs', 'CleanupGuest', 'Finalize', 'PowerOff')
         @(Steps | Where-Object { $_.status -notin 'Succeeded', 'Skipped' }) | Should -BeNullOrEmpty
         StepStatus 'CopyScript' | Should -Be 'Skipped'
         (Steps | Where-Object id -eq 'Pkg:Horizon').message | Should -Be 'Installed version 1.0'
@@ -652,6 +723,33 @@ Describe 'Invoke-GIStageMaintain' {
         $r.Data.actions | Should -Be @('VmTools', 'Horizon')
         $r.Data.manifest.Horizon | Should -Be '2512.0.0'
         $run.safetySnapshot.name | Should -Be "pre-maint-$($run.runId)"
+    }
+
+    It 'reverts to the chosen start snapshot before taking the safety snapshot' {
+        Set-ModVar Snaps @((New-PSnap 'b0' 'Baseline' -MinutesAgo 900), (New-PSnap 'b1' 'Baseline 26.11.25.0945' 'b0' -Current -MinutesAgo 400))
+        Set-GIRunOptions -Config $cfg -Run $run -StartSnapshot 'Baseline'
+        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+        @($global:GITestCtx.Reverted) | Should -Be @('b0')
+        (Steps | Where-Object id -eq 'RevertToStart').message | Should -Be 'Reverted to Baseline'
+        $run.startSnapshot.name | Should -Be 'Baseline'
+        $run.safetySnapshot.name | Should -Be "pre-maint-$($run.runId)"
+    }
+
+    It 'fails the start-snapshot step when no snapshot has that name' {
+        Set-ModVar Snaps @((New-PSnap 'b0' 'Baseline' -Current))
+        Set-GIRunOptions -Config $cfg -Run $run -StartSnapshot 'Nope'
+        { Invoke-GIStageMaintain -Config $cfg -Run $run } | Should -Throw "*'Nope' not found*"
+        StepStatus 'RevertToStart' | Should -Be 'Failed'
+    }
+
+    It 'uses the snapshot the VM is on as the revert point when the safety snapshot is skipped' {
+        Set-ModVar Snaps @((New-PSnap 'b0' 'Baseline' -Current))
+        Set-GIRunOptions -Config $cfg -Run $run -SkipSafetySnapshot
+        $null = Invoke-GIStageMaintain -Config $cfg -Run $run
+        Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 0 -Exactly
+        $run.safetySnapshot.name | Should -Be 'Baseline'
+        $run.safetySnapshot.adopted | Should -BeTrue
+        (Steps | Where-Object id -eq 'SafetySnapshot').message | Should -BeLike 'Skipped by run option*'
     }
 
     It 'marks only the failing package step Failed and stops there' {

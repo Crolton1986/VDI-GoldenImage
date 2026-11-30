@@ -158,6 +158,11 @@ function New-GIStartRunDialog {
     [OutputType([string])]
     param([Parameter(Mandatory)]$Summary)
     $body = "<p>This powers on $(ConvertTo-GIHtml $Summary.vm), installs updates and packages, and pushes the new snapshot to the test pool $(ConvertTo-GIHtml $Summary.testPool). Nothing reaches production until someone approves.</p>"
+    $sid = ConvertTo-GIHtml $Summary.id
+    $body += "<details class=""field""><summary>Advanced options</summary>" +
+        "<div class=""field""><label for=""sr-snap-$sid"">Start from snapshot</label><input type=""text"" id=""sr-snap-$sid"" name=""startSnapshot"" maxlength=""80"" autocomplete=""off""><div class=""help"">Optional. Exact snapshot name. The golden VM is reverted to it before anything else happens. Leave empty to start from whatever snapshot the VM is on now.</div></div>" +
+        "<div class=""field""><label><input type=""checkbox"" name=""skipSafetySnapshot"" value=""on""> Don't create a pre-maint safety snapshot</label><div class=""help"">The snapshot the run starts from becomes the revert point if the run fails.</div></div>" +
+        "<div class=""field""><label><input type=""checkbox"" name=""forceReinstall"" value=""on""> Force reinstall of the selected packages</label><div class=""help"">Reinstalls each package even when the installed version is already current. Use it to repair a broken install or its settings.</div></div></details>"
     New-GIModal -Id "dlg-start-$($Summary.id)" -Title "Start a full run for $($Summary.name)?" -BodyHtml $body -ConfirmLabel 'Start run' -Api "POST /api/images/$($Summary.id)/runs" -Then 'reload'
 }
 

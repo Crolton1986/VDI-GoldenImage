@@ -10,6 +10,9 @@
   -FromStage <name> continue an existing run (-RunId) from that stage through Validate
   -FromStep <id>    with -FromStage Maintain or -Stage Maintain: resume Maintain at that sub-step (e.g. Pkg:Horizon;
                     SafetySnapshot restarts it). Without it, a failed Maintain resumes at its first unfinished step.
+  -StartSnapshot <name>  with -Stage All: revert the powered-off golden VM to this snapshot before Maintain starts
+  -SkipSafetySnapshot    with -Stage All: no pre-maint snapshot; the snapshot the run starts from is the revert point
+  -ForceReinstall        reinstall the selected packages even when the installed version is current (passes -Force to the guest script)
   -FromRequest      run the request queued by the dashboard (state/<imageId>/run-request.json); used by the VDI-GI-Runner task
   -ImageId <id>     the golden image to work on. Without it: one image = that image; several images = All, PostCheck, Status
                     and -FromRequest go through every image in turn (paused images are skipped for All), other stages need -ImageId.
@@ -39,6 +42,9 @@ param(
     [ValidateSet('Preflight', 'Maintain', 'Snapshot', 'TestPush', 'Validate')] [string] $FromStage,
     [ValidatePattern('^[A-Za-z]+(:[A-Za-z]+)?$')] [string] $FromStep,
     [switch] $FromRequest,
+    [ValidatePattern('^[\w .:()+-]{1,80}$')] [string] $StartSnapshot,
+    [switch] $SkipSafetySnapshot,
+    [switch] $ForceReinstall,
     [ValidatePattern('^[a-z0-9][a-z0-9-]*$')] [string] $ImageId
 )
 $ErrorActionPreference = 'Stop'
@@ -105,6 +111,9 @@ if ($FromRequest) {
         'Rollback'  { $Stage = 'Rollback'; $PoolName = $req.pool; $SnapshotName = $req.snapshotName; $ForceLogoff = [bool]$req.forceLogoff }
     }
     $lockStage = if ($FromStage) { "From$FromStage" } else { $Stage }
+    if ($req.PSObject.Properties['startSnapshot'] -and $req.startSnapshot) { $StartSnapshot = [string]$req.startSnapshot }
+    if ($req.PSObject.Properties['skipSafetySnapshot'] -and $req.skipSafetySnapshot) { $SkipSafetySnapshot = $true }
+    if ($req.PSObject.Properties['forceReinstall'] -and $req.forceReinstall) { $ForceReinstall = $true }
     Set-GIPipelineLockInfo -Config $config -Stage $lockStage -RunId $RunId -RequestedBy $requestedBy
     Write-Host "Running queued request $($req.id): $($req.action) from $requestedBy"
 }
@@ -150,6 +159,11 @@ try {
         $run = if ($Stage -eq 'All' -and -not $FromStage) { New-GIRun -Config $config } else { Resolve-Run }
         if ($run.status -in 'Scheduled', 'Completed', 'RolledBack') { throw "Run $($run.runId) is $($run.status); start a new run instead." }
         $run.goldenVm = $config.GoldenImage.VmName
+        $optArgs = @{ Config = $config; Run = $run }
+        if ($StartSnapshot) { $optArgs.StartSnapshot = $StartSnapshot }
+        if ($SkipSafetySnapshot) { $optArgs.SkipSafetySnapshot = $true }
+        if ($ForceReinstall) { $optArgs.ForceReinstall = $true }
+        if ($optArgs.Count -gt 2) { Set-GIRunOptions @optArgs }
         Update-GIPipelineLock -Config $config -RunId $run.runId
         Remove-Item -LiteralPath (Get-GIStopFlagPath -Config $config -RunId $run.runId) -Force -ErrorAction SilentlyContinue
         Write-GILog -Config $config -RunId $run.runId -Message "Pipeline $lockStage started by $requestedBy (stages: $($stages -join ', '))"

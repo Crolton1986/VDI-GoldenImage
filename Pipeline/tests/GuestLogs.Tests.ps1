@@ -67,6 +67,31 @@ Describe 'Invoke-GIGuestLogCollection' {
             $res.Message | Should -Match 'VMware Tools is not running'
         }
     }
+    It 'tries the minimal collection and reports the guest output when the full one prints no archive line' {
+        InModuleScope VDI-GIPipeline -Parameters @{ c = $script:cfg; r = $script:run; v = $script:vm } {
+            param($c, $r, $v)
+            Mock Get-VM { [pscustomobject]@{ PowerState = 'PoweredOn' } }
+            Mock Invoke-GIGuestScript { [pscustomobject]@{ ScriptOutput = 'Add-Type : boom'; ExitCode = 1 } }
+            $script:warned = @()
+            Mock Write-GILog { if ($Level -eq 'Warn') { $script:warned += $Message } }
+            $res = Invoke-GIGuestLogCollection -Config $c -Run $r -VM $v -Credential ([pscredential]::new('a', (ConvertTo-SecureString 'x' -AsPlainText -Force)))
+            Should -Invoke Invoke-GIGuestScript -Times 2 -Exactly
+            $res.Skipped | Should -BeTrue
+            $res.Message | Should -Match 'Add-Type : boom'
+            ($script:warned -join ' ') | Should -Match 'Guest output: Add-Type : boom'
+        }
+    }
+    It 'builds a valid minimal guest script' {
+        $t = Get-GIGuestLogScript -Config $script:cfg -WindowStart (Get-Date) -Minimal
+        $err = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($t, [ref]$null, [ref]$err)
+        $err | Should -BeNullOrEmpty
+        $t | Should -Match 'GILOGZIP='
+    }
+    It 'summarizes guest output for a log line' {
+        Get-GIGuestOutputTail -Output '' | Should -Be '(no output)'
+        Get-GIGuestOutputTail -Output "a`r`n`r`nb" | Should -Be 'a | b'
+        (Get-GIGuestOutputTail -Output ('x' * 5000)).Length | Should -BeLessOrEqual 1503
+    }
     It 'copies the guest archive to <Logs>/<RunId>/guest and expands it' {
         InModuleScope VDI-GIPipeline -Parameters @{ c = $script:cfg; r = $script:run; v = $script:vm } {
             param($c, $r, $v)

@@ -73,6 +73,8 @@ function New-GIRun {
         progress       = ''
         stages         = $stages
         safetySnapshot = $null
+        startSnapshot  = $null
+        options        = [ordered]@{ startSnapshot = $null; skipSafetySnapshot = $false; forceReinstall = $false }
         retention      = $null
         snapshot       = $null
         validation     = [ordered]@{ passed = $false; checks = @() }
@@ -84,6 +86,52 @@ function New-GIRun {
     $run = ConvertTo-GIDateString ($table | ConvertTo-Json -Depth 10 | ConvertFrom-Json -Depth 10)
     Save-GIRun -Config $Config -Run $run
     return $run
+}
+
+function Set-GIRunField {
+    # Sets a top-level run property, adding it on runs saved before it existed (StrictMode forbids assigning a missing one).
+    param([Parameter(Mandatory)] $Run, [Parameter(Mandatory)] [string] $Name, $Value)
+    Add-Member -InputObject $Run -NotePropertyName $Name -NotePropertyValue $Value -Force
+}
+
+function Get-GIRunProp {
+    param([Parameter(Mandatory)] $Run, [Parameter(Mandatory)] [string] $Name)
+    $p = $Run.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+    return $null
+}
+
+function Get-GIRunOption {
+    # Run option with a default. Runs created before options existed have no 'options' object.
+    param([Parameter(Mandatory)] $Run, [Parameter(Mandatory)] [string] $Name, $Default = $null)
+    $o = if ($Run.PSObject.Properties['options']) { $Run.options } else { $null }
+    if ($null -eq $o) { return $Default }
+    $p = $o.PSObject.Properties[$Name]
+    if ($p -and $null -ne $p.Value -and "$($p.Value)" -ne '') { return $p.Value }
+    return $Default
+}
+
+function Set-GIRunOptions {
+    # Merges the given options into run.options (creating the object on older runs) and saves the run.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [hashtable] $Config,
+        [Parameter(Mandatory)] $Run,
+        [string] $StartSnapshot,
+        [switch] $SkipSafetySnapshot,
+        [switch] $ForceReinstall
+    )
+    $cur = [ordered]@{
+        startSnapshot      = [string](Get-GIRunOption -Run $Run -Name 'startSnapshot' -Default '')
+        skipSafetySnapshot = [bool](Get-GIRunOption -Run $Run -Name 'skipSafetySnapshot' -Default $false)
+        forceReinstall     = [bool](Get-GIRunOption -Run $Run -Name 'forceReinstall' -Default $false)
+    }
+    if ($PSBoundParameters.ContainsKey('StartSnapshot')) { $cur.startSnapshot = $StartSnapshot }
+    if ($SkipSafetySnapshot) { $cur.skipSafetySnapshot = $true }
+    if ($ForceReinstall) { $cur.forceReinstall = $true }
+    $obj = [pscustomobject]$cur
+    if ($Run.PSObject.Properties['options']) { $Run.options = $obj } else { $Run | Add-Member -NotePropertyName options -NotePropertyValue $obj }
+    Save-GIRun -Config $Config -Run $Run
 }
 
 function Get-GIRun {

@@ -173,11 +173,14 @@ function New-GIGoldenSnapshot {
 
     if (-not $PSCmdlet.ShouldProcess($vm.Name, "Create snapshot $name")) { return }
     $snap = New-Snapshot -VM $vm -Name $name -Description $desc -Memory:$false -Quiesce:$false -Confirm:$false -ErrorAction Stop
+    # A plain object, not the hashtable: a hashtable's own properties (Keys, Values, Count) would be read as component names downstream
+    $mf = [ordered]@{}
+    foreach ($k in $Manifest.Keys) { $mf[[string]$k] = [string]$Manifest[$k] }
     [pscustomobject]@{
         id        = [string]$snap.Id
         name      = $snap.Name
         createdAt = ([datetime]$snap.Created).ToString('o')
-        manifest  = $Manifest
+        manifest  = [pscustomobject]$mf
     }
 }
 

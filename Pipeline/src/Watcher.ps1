@@ -116,10 +116,12 @@ function New-GIWatcherPlan {
     $p = Get-GIWatcherPaths -Config $Config
     $s = Get-GIWatcherSettings -Config $Config
     $maxPasses = [int](Get-GIConfigValue $Config 'GoldenImage.WindowsUpdate.MaxPasses' 5)
+    $force = [bool](Get-GIRunOption -Run $Run -Name 'forceReinstall' -Default $false)
     $steps = foreach ($id in @(Get-GIWatcherStepIds -Run $Run)) {
         if ($id -notmatch '^[A-Za-z]+(:[A-Za-z]+)?$') { throw "Step id '$id' can't be handed to the guest watcher." }
         if ($id -ceq 'EnableUpdates') { [ordered]@{ id = $id; kind = 'Action'; action = 'Update' } }
         elseif ($id -ceq 'WindowsUpdate') { [ordered]@{ id = $id; kind = 'WindowsUpdate'; maxPasses = $maxPasses } }
+        elseif ($force) { [ordered]@{ id = $id; kind = 'Action'; action = $id.Substring(4); force = $true } }   # package step: reinstall even when current
         else { [ordered]@{ id = $id; kind = 'Action'; action = $id.Substring(4) } }
     }
     return [pscustomobject][ordered]@{
