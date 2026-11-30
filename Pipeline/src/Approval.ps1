@@ -88,6 +88,8 @@ function Deny-GIRun {
     foreach ($s in 'Promote', 'PostCheck') { Set-GIStage -Config $Config -Run $run -Stage $s -Status Skipped }
     $run.status = 'Rejected'
     Save-GIRun -Config $Config -Run $run
+    # The rejected snapshot leaves testing; the cleanup removes it once the test pool moves off it
+    $null = Set-GIAbandonedSnapshot -Config $Config -RunId $RunId
     Write-GILog -Config $Config -RunId $RunId -Message "Rejected by $By. $Comment" -Level Warn
     Save-GIReport -Config $Config -Run $run | Out-Null
     Send-GIReport -Config $Config -Run $run
@@ -187,7 +189,9 @@ function Invoke-GIStagePostCheck {
         $Run.status = 'Completed'
         Save-GIRun -Config $Config -Run $Run
         Set-GILastKnownGood -Config $Config -Run $Run
-        Invoke-GIPostProductionRetention -Config $Config -Run $Run
+        # Lane 5 runs later, off-hours, once every pool has finished priming (Invoke-GISnapshotCleanup)
+        $win = Get-GIConfigValue $Config 'Snapshots.CleanupWindow' @{ Start = '01:00'; End = '05:00' }
+        Write-GILog -Config $Config -RunId $Run.runId -Message "Production is on $($Run.snapshot.name). Snapshot cleanup is due in the next window ($($win.Start)-$($win.End))."
     } finally {
         Save-GIReport -Config $Config -Run $Run | Out-Null
         Send-GIReport -Config $Config -Run $Run
@@ -195,35 +199,11 @@ function Invoke-GIStagePostCheck {
     return $true
 }
 
-function Invoke-GIPostProductionRetention {
-    <#
-    .SYNOPSIS
-      Runs snapshot retention once production is on the new Baseline. Results go in $Run.retention and
-      the report. Never throws: a completed run stays completed.
-    #>
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] [hashtable] $Config, [Parameter(Mandatory)] $Run)
-    try {
-        $life = Invoke-GISnapshotLifecycle -Config $Config -Run $Run -RunFinished
-        $rec = ConvertTo-GIRetentionRecord -Result $life
-        $msg = "Snapshot retention $($life.Mode): removed $(@($life.Removed).Count)$(if (@($life.Removed).Count) { " ($($life.Removed -join ', '))" }). Chain: $($life.Chain)"
-        if ($null -ne $rec.freedGb) { $msg += ". Freed $($rec.freedGb) GB" }
-        Write-GILog -Config $Config -RunId $Run.runId -Message $msg -Level $(if (@($life.Errors).Count) { 'Warn' } else { 'Info' })
-        foreach ($w in $life.Warnings) { Write-GILog -Config $Config -RunId $Run.runId -Message $w -Level Warn }
-        foreach ($e in $life.Errors) { Write-GILog -Config $Config -RunId $Run.runId -Message $e -Level Error }
-    } catch {
-        $rec = [pscustomobject]@{ at = (Get-Date).ToString('o'); mode = 'Failed'; errors = @("Snapshot retention failed: $($_.Exception.Message)") }
-        Write-GILog -Config $Config -RunId $Run.runId -Message $rec.errors[0] -Level Error
-    }
-    if ($Run -is [System.Collections.IDictionary] -or $Run.PSObject.Properties['retention']) { $Run.retention = $rec }
-    else { $Run | Add-Member -NotePropertyName retention -NotePropertyValue $rec }
-    Save-GIRun -Config $Config -Run $Run
-}
-
 function Invoke-GIRollback {
     <#
     .SYNOPSIS
-      Pushes the last-known-good snapshot (or -SnapshotName) to a pool. Starts now unless -StartTime given.
+      Pushes one pool to the rollback snapshot (N-1, or -SnapshotName). Starts now unless -StartTime given.
+      To roll back production as a whole (lane 4: every pool, N tagged and kept) use Invoke-GIRollbackProduction.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -235,9 +215,10 @@ function Invoke-GIRollback {
         [string] $RunId
     )
     if (-not $SnapshotName) {
-        $lkg = Get-GILastKnownGood -Config $Config
-        if (-not $lkg) { throw 'No last-known-good snapshot recorded; pass -SnapshotName.' }
-        $SnapshotName = $lkg.snapshotName
+        # Not the last known good: after a promotion that is the snapshot being rolled back from
+        $st = Get-GISnapshotState -Config $Config
+        if (-not $st.rollback) { throw 'No rollback snapshot (N-1) is recorded for this image; pass -SnapshotName.' }
+        $SnapshotName = $st.rollback.name
     }
     $img  = Get-GIHorizonBaseImage -Config $Config -SnapshotName $SnapshotName
     $pool = Get-GIHorizonPool -Name $PoolName

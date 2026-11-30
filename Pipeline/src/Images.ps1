@@ -58,7 +58,7 @@ function Get-GIImageDefaults {
         Pools = @{ Test = @{ Name = ''; LogoffPolicy = 'FORCE_LOGOFF' }; Production = @(); PushTimeoutMin = 120 }
         Validation = @{ GuestSampleCount = 2; RequiredServices = @('wsnm', 'svservice', 'frxsvc'); MachineReadyTimeoutMin = 60
                         StuckMachineGraceMin = 10; AutoRecreateStuckMachines = $true; MaxRecreateAttempts = 2; AgentReadyTimeoutMin = 10 }
-        Snapshots = @{ NamePrefix = 'Baseline'; Mode = 'Chain'; Keep = 2; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true; ConsolidateTimeoutMin = 60; MinFreeSpacePercent = 15; CleanupFailedRuns = $true }
+        Snapshots = @{ NamePrefix = 'Baseline'; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true; ConsolidateTimeoutMin = 60; MinFreeSpacePercent = 15; CleanupWindow = @{ Start = '01:00'; End = '05:00' } }
         Promotion = @{ AutoPromote = $false; MaintenanceWindow = @{ Days = @('Saturday'); StartTime = '22:00' }; PipelineSchedule = @{ Day = 'Tuesday'; Time = '20:00' } }
         AppVolumes = @{ TestPackages = @() }
     }
@@ -379,7 +379,7 @@ function Invoke-GIConfigMigration {
     $moved = 0
     foreach ($k in 'State', 'Logs', 'Reports') {
         $src = $Config.Paths[$k]
-        $files = @(Get-ChildItem -LiteralPath $src -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $runFilter -or ($k -eq 'State' -and $_.Name -in 'lastKnownGood.json', 'run-request.json') })
+        $files = @(Get-ChildItem -LiteralPath $src -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $runFilter -or ($k -eq 'State' -and $_.Name -in 'lastKnownGood.json', 'snapshots.json', 'run-request.json') })
         $dirs = @(Get-ChildItem -LiteralPath $src -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $runFilter })
         if ($files.Count + $dirs.Count -eq 0) { continue }
         $bk = Join-Path (Join-Path $backup $k) ''
@@ -460,6 +460,7 @@ function Get-GIImageSummary {
     $active = $runs | Where-Object { $_.status -in 'Running', 'AwaitingApproval' } | Select-Object -First 1
     $last = $runs | Select-Object -First 1
     $lkg = Get-GILastKnownGood -Config $ic
+    $snapState = Get-GISnapshotState -Config $ic
     [ordered]@{
         id = $e.Id; name = $e.Name; description = $e.Description; os = $e.Os; paused = [bool]$e.Paused
         vm = [string]$e.GoldenImage.VmName; testPool = [string]$e.Pools.Test.Name
@@ -471,6 +472,10 @@ function Get-GIImageSummary {
         lastRun = Get-GIRunSummary $last
         activeRun = Get-GIRunSummary $active
         lastKnownGood = if ($lkg) { [ordered]@{ snapshotName = [string]$lkg.snapshotName; runId = [string]$lkg.runId; promotedAt = [string]$lkg.promotedAt } } else { $null }
+        rollbackSnapshot = if ($snapState.rollback) { [string]$snapState.rollback.name } else { $null }
+        testingSnapshot = if ($snapState.testing) { [string]$snapState.testing.name } else { $null }
+        rolledBack = @($snapState.rolledBack | ForEach-Object { [string]$_.name })
+        cleanupDue = [bool]$snapState.cleanupDue
     }
 }
 

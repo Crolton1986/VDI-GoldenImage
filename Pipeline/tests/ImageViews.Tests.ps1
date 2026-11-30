@@ -159,10 +159,22 @@ Describe 'Overview: last pushed, retention, inline status (gap 6)' {
         $h | Should -Match 'data-col="pushed" class="muted">2026-11-22 22:00:00 <span class="mono small">Baseline 2&lt;x&gt;</span>'
         $h | Should -Match 'data-pool="PRD-W11-2".*?data-col="pushed" class="muted">None recorded'
     }
+    It 'offers Roll back production to admins only when a rollback snapshot (N-1) is recorded' {
+        $none = New-GIImageOverviewPage -Summary (Img) -Ctx (Ctx) -Prune $true
+        $none | Should -Match 'No rollback snapshot \(N-1\) is recorded yet'
+        $none | Should -Not -Match 'id="dlg-rollback-prod"'
+        $img = Img; $img.rollbackSnapshot = 'W11_2026-10_sealed'; $img.cleanupDue = $true
+        $h = New-GIImageOverviewPage -Summary $img -Ctx (Ctx) -Prune $true
+        $h | Should -Match 'id="dlg-rollback-prod"'
+        $h | Should -Match 'POST /api/images/win11-corp/rollback'
+        $h | Should -Match 'pushed back to <span class="mono">W11_2026-10_sealed</span>'
+        $h | Should -Match 'A cleanup is due'
+        (New-GIImageOverviewPage -Summary $img -Ctx (Ctx 'Viewer') -Prune $true) | Should -Not -Match 'Roll back production'
+    }
     It 'explains the Outside retention tag and says when pruning is off' {
-        (New-GIImageOverviewPage -Summary (Img) -Ctx (Ctx) -SnapshotsKept 2 -Prune $true) | Should -Match 'marked Outside retention are the ones the next retention pass would remove\.'
-        (New-GIImageOverviewPage -Summary (Img) -Ctx (Ctx) -SnapshotsKept 2 -Prune $true) | Should -Not -Match 'Pruning is off'
-        (New-GIImageOverviewPage -Summary (Img) -Ctx (Ctx) -SnapshotsKept 2 -Prune $false) | Should -Match 'Pruning is off, so nothing is removed'
+        (New-GIImageOverviewPage -Summary (Img) -Ctx (Ctx) -Prune $true) | Should -Match 'marked Outside retention are the ones the next cleanup would remove\.'
+        (New-GIImageOverviewPage -Summary (Img) -Ctx (Ctx) -Prune $true) | Should -Not -Match 'Pruning is off'
+        (New-GIImageOverviewPage -Summary (Img) -Ctx (Ctx) -Prune $false) | Should -Match 'Pruning is off, so nothing is removed'
         (Get-GIOverviewScript -ImageId 'a') | Should -Match "textContent='Outside retention'"
     }
     It 'answers actions inline: the dialogs close and write a status line, nothing reloads' {
@@ -241,6 +253,29 @@ Describe 'Run page' {
         $a | Should -Match '1 step not run'
         $a | Should -Match '1 step succeeded'
         foreach ($r in 'Approver', 'Viewer') { (Buttons (New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx $r))) | Should -Not -Contain 'Retry from this step' }
+    }
+    It 'failed Maintain that was reverted: says the VM went back to the start snapshot' {
+        $d = Detail 'Failed' 'Maintain' @((Step 'Pkg:Horizon' 'Install Horizon Agent' 'Failed'))
+        $d.run | Add-Member -NotePropertyName revertedOnFailure -NotePropertyValue $true
+        $d.run | Add-Member -NotePropertyName startSnapshot -NotePropertyValue ([pscustomobject]@{ id = 'n1'; name = 'W11_2026-10_sealed' })
+        $a = New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx 'Admin')
+        $a | Should -Match 'powered off and reverted to W11_2026-10_sealed'
+        $a | Should -Match 'starts from the production snapshot'
+    }
+    It 'test failed: fix forward and redo for Admin, the follow-up once chosen' {
+        $d = Detail 'TestFailed' 'Validate'
+        $d.run | Add-Member -NotePropertyName testFailed -NotePropertyValue ([pscustomobject]@{ at = '2026-11-25T02:44:00'; testPool = "Test pool 'TST-W11' pushed back to GI-prev"; resolution = $null })
+        $a = New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx 'Admin')
+        $a | Should -Match 'The test pool failed validation'
+        $a | Should -Match 'pushed back to GI-prev'
+        (Buttons $a) | Should -Contain 'Fix forward from this snapshot'
+        (Buttons $a) | Should -Contain 'Redo from production'
+        $a | Should -Match 'POST /api/images/[^/]+/runs/20261125-020000/fixforward'
+        (Buttons (New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx 'Viewer'))) | Should -Not -Contain 'Redo from production'
+        $d.run.testFailed.resolution = [pscustomobject]@{ action = 'FixForward'; runId = '20261126-020000' }
+        $b = New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx 'Admin')
+        $b | Should -Match 'Fixed forward in run <a class="mono" href="[^"]+/runs/20261126-020000"'
+        (Buttons $b) | Should -Not -Contain 'Fix forward from this snapshot'
     }
     It 'tags steps kept from an earlier attempt as Resumed, with the suffix moved out of the message (gap 12)' {
         $kept = Step 'SafetySnapshot' 'Safety snapshot' 'Succeeded'; $kept.message = 'taken (earlier attempt)'; $kept.resumed = $true

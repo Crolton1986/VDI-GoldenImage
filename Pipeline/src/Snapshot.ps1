@@ -1,123 +1,65 @@
 #----------------[ Golden image snapshot creation + retention ]----------------
-# New snapshots are named '<Snapshots.NamePrefix> yy.MM.dd.HHmm' (default 'Baseline 26.11.24.0131').
-# Retention only ever touches snapshots the pipeline manages: '<prefix> *', 'GI-*' (older runs)
-# and 'pre-maint-*' safety snapshots. Anything else, including the root (Master) snapshot, is kept.
+# Naming, state roles and the lane overview live in SnapshotState.ps1.
 #
-# Chain mode (Snapshots.Mode = 'Chain', the default) keeps the chain short:
-#   Master > <previous Baseline> > <production Baseline>
-# After a production push passes PostCheck, older Baselines and finished pre-maint snapshots are
-# removed even though they sit under the production snapshot. vSphere merges a removed snapshot's
-# changes into its child, so nothing is lost; disks are consolidated after each removal.
-#
-# A snapshot is never removed when it is:
-#   - the root snapshot, or not managed by the pipeline
-#   - referenced by any Horizon pool (current image or pending/scheduled push)
-#   - the last-known-good snapshot, or created by the current run (unless the run is finished)
-#   - an ancestor of a pending push (Chain mode) or of any protected snapshot (Tree mode),
-#     while Snapshots.ProtectAncestors is on
-#   - one of the newest <Snapshots.Keep> Baselines
-
-$script:GIManagedSnapshotPatterns = @('GI-*', 'pre-maint-*')
-$script:GISafetySnapshotPatterns  = @('pre-maint-*')
-
-function Get-GISnapshotNamePrefix {
-    param([Parameter(Mandatory)] [hashtable] $Config)
-    $p = [string](Get-GIConfigValue $Config 'Snapshots.NamePrefix' 'Baseline')
-    if (-not $p.Trim()) { $p = 'Baseline' }
-    return $p.Trim()
-}
-
-function Get-GIBaselineSnapshotPatterns {
-    # Name patterns that count as Baselines for retention (newest <Keep> of these are kept)
-    param([Parameter(Mandatory)] [hashtable] $Config)
-    return @("$(Get-GISnapshotNamePrefix -Config $Config) *", 'GI-*') | Select-Object -Unique
-}
-
-function New-GISnapshotName {
-    param([Parameter(Mandatory)] [string] $Prefix, [datetime] $At = (Get-Date))
-    return "$Prefix $($At.ToString('yy.MM.dd.HHmm'))"
-}
+# Retention (lane 5) only touches snapshots the pipeline manages: '*_sealed*', '*_drift*', and the names of
+# earlier versions ('<Snapshots.NamePrefix> *', 'GI-*', 'pre-maint-*'). Anything else, including the root, is kept.
+# A managed snapshot is kept when it is:
+#   - used by any Horizon pool, or the target of a pending push (and, with ProtectAncestors, any parent of that target)
+#   - the production snapshot, the rollback point (N-1), in testing, or tagged rolled back
+#   - the current run's snapshot
+# Everything else is removed. vSphere merges a removed snapshot's changes into its child, so the chain shrinks to
+#   Base > N-1 (rollback) > N (prod)
+# and nothing a pool uses changes.
 
 function Get-GISnapshotPruneCandidates {
     <#
     .SYNOPSIS
       Pure decision logic. Input snapshots need Id, Name, Created, ParentId ($null for root).
-      Returns objects: Id, Name, Created, Action (Keep|Remove), Reason.
-    .PARAMETER Mode
-      Tree: keep the newest <Keep> of each kind; ProtectAncestors keeps every parent of a protected snapshot.
-      Chain: Baselines keep the newest <Keep>; safety snapshots go once unprotected; the root is always kept;
-      ProtectAncestors only keeps parents of a pending push (PendingIds/PendingNames).
+      -Keep maps a snapshot id or name to the reason it stays. Returns Id, Name, Created, Action (Keep|Remove), Reason.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Snapshots,
-        [AllowEmptyCollection()] [string[]] $ProtectedIds = @(),
-        [AllowEmptyCollection()] [string[]] $ProtectedNames = @(),
+        [hashtable] $Keep = @{},
         [AllowEmptyCollection()] [string[]] $PendingIds = @(),
         [AllowEmptyCollection()] [string[]] $PendingNames = @(),
-        [ValidateRange(1, 100)] [int] $Keep = 3,
         [bool] $ProtectAncestors = $true,
-        [ValidateSet('Tree', 'Chain')] [string] $Mode = 'Tree',
-        [string[]] $BaselinePatterns = @('GI-*')
+        [string[]] $ManagedPatterns = @('*_sealed', '*_sealed-*', '*_sealed.*', '*_drift', '*_drift-*', 'GI-*', 'pre-maint-*')
     )
-
-    $safetyPatterns = $script:GISafetySnapshotPatterns
     $isLike = { param($name, $patterns) foreach ($pt in $patterns) { if ($name -like $pt) { return $true } }; return $false }
-
     $byId = @{}
     foreach ($s in $Snapshots) { $byId[[string]$s.Id] = $s }
 
-    # Seed protection: explicit ids + names (pending pushes are in use too)
-    $protectedReason = @{}
-    $pendingSeed = [System.Collections.Generic.List[string]]::new()
+    $reasonFor = @{}
     foreach ($s in $Snapshots) {
         $id = [string]$s.Id
-        if ($ProtectedIds -contains $id -or $ProtectedNames -contains $s.Name) { $protectedReason[$id] = 'Protected (in use / last-known-good / current run)' }
+        if ($Keep.ContainsKey($id)) { $reasonFor[$id] = [string]$Keep[$id] }
+        elseif ($s.Name -and $Keep.ContainsKey([string]$s.Name)) { $reasonFor[$id] = [string]$Keep[[string]$s.Name] }
         if ($PendingIds -contains $id -or $PendingNames -contains $s.Name) {
-            $protectedReason[$id] = 'Protected (pending push)'
-            $pendingSeed.Add($id)
-        }
-    }
-
-    if ($ProtectAncestors) {
-        $seeds = if ($Mode -eq 'Chain') { @($pendingSeed) } else { @($protectedReason.Keys) }
-        $label = if ($Mode -eq 'Chain') { 'Ancestor of a pending push' } else { 'Ancestor of a protected snapshot' }
-        foreach ($id in $seeds) {
-            $seen = @{}
-            $cur = $byId[$id]
-            while ($cur -and $cur.ParentId -and -not $seen.ContainsKey([string]$cur.ParentId)) {
-                $pid_ = [string]$cur.ParentId
-                $seen[$pid_] = $true
-                if (-not $protectedReason.ContainsKey($pid_)) { $protectedReason[$pid_] = $label }
-                $cur = $byId[$pid_]
+            $reasonFor[$id] = 'Pending push'
+            if ($ProtectAncestors) {
+                $seen = @{}; $cur = $s
+                while ($cur -and $cur.ParentId -and -not $seen.ContainsKey([string]$cur.ParentId)) {
+                    $p = [string]$cur.ParentId; $seen[$p] = $true
+                    if (-not $reasonFor.ContainsKey($p)) { $reasonFor[$p] = 'Parent of a pending push' }
+                    $cur = $byId[$p]
+                }
             }
         }
     }
 
-    # Newest N kept: Baselines as one group; in Tree mode each safety pattern is its own group too
-    $keepNewest = @{}
-    $groups = @(, $BaselinePatterns)
-    if ($Mode -eq 'Tree') { foreach ($pt in $safetyPatterns) { $groups += , @($pt) } }
-    foreach ($g in $groups) {
-        $Snapshots | Where-Object { & $isLike $_.Name $g } |
-            Sort-Object { [datetime]$_.Created } -Descending |
-            Select-Object -First $Keep |
-            ForEach-Object { $keepNewest[[string]$_.Id] = $true }
-    }
-
     foreach ($s in ($Snapshots | Sort-Object { [datetime]$_.Created })) {
         $id = [string]$s.Id
-        $baseline = & $isLike $s.Name $BaselinePatterns
-        $safety   = & $isLike $s.Name $safetyPatterns
-
         $action = 'Keep'
-        $reason = if ($Mode -eq 'Chain' -and -not $s.ParentId) { 'Root snapshot' }
-                  elseif (-not ($baseline -or $safety)) { 'Not created by pipeline' }
-                  elseif ($protectedReason.ContainsKey($id)) { $protectedReason[$id] }
-                  elseif ($keepNewest.ContainsKey($id)) { "Within newest $Keep" }
-                  elseif ($Mode -eq 'Chain' -and $safety) { $action = 'Remove'; 'Safety snapshot of a finished run' }
-                  else { $action = 'Remove'; 'Older than retention' }
-
+        $reason = if (-not $s.ParentId) { 'Root snapshot (base)' }
+                  elseif (-not (& $isLike $s.Name $ManagedPatterns)) { 'Not created by pipeline' }
+                  elseif ($reasonFor.ContainsKey($id)) { $reasonFor[$id] }
+                  else {
+                      $action = 'Remove'
+                      if ($s.Name -like 'pre-maint-*') { 'Safety snapshot from an earlier pipeline version' }
+                      elseif ($s.Name -like '*_drift*') { 'Drift snapshot no pool uses' }
+                      else { 'No pool uses it and it is not the rollback point' }
+                  }
         [pscustomobject]@{ Id = $id; Name = $s.Name; Created = $s.Created; Action = $action; Reason = $reason }
     }
 }
@@ -155,21 +97,29 @@ function ConvertTo-GISnapshotInfo {
 function New-GIGoldenSnapshot {
     <#
     .SYNOPSIS
-      Snapshots the powered-off golden VM as '<NamePrefix> yy.MM.dd.HHmm', with the version manifest in the description.
+      Snapshots the powered-off, sealed golden VM as '<image>_<yyyy-MM>_sealed' (fix forward: '<parent>.1'), with the
+      run id, installed KBs and version manifest in the description. Memory and quiesce off: small delta, clean push.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)] [hashtable] $Config,
         [Parameter(Mandatory)] $Run,
-        [hashtable] $Manifest = @{}
+        [hashtable] $Manifest = @{},
+        [AllowEmptyCollection()] [string[]] $Kbs = @()
     )
     $vm = Get-VM -Name $Config.GoldenImage.VmName -ErrorAction Stop
     if ($vm.PowerState -ne 'PoweredOff') {
-        throw "Golden VM '$($vm.Name)' is $($vm.PowerState); it must be powered off (finalized) before the snapshot."
+        throw "Golden VM '$($vm.Name)' is $($vm.PowerState); it must be powered off (sealed) before the snapshot."
     }
-    $name = New-GISnapshotName -Prefix (Get-GISnapshotNamePrefix -Config $Config)
-    $desc = "VDI pipeline run $($Run.runId). Manifest: " + ($Manifest | ConvertTo-Json -Compress)
-    if ($desc.Length -gt 4000) { $desc = $desc.Substring(0, 4000) }
+    $existing = @(Get-Snapshot -VM $vm -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
+    $parent = ''
+    $note = ''
+    if (Get-GIRunOption -Run $Run -Name 'fixForwardFrom' -Default '') {
+        $start = Get-GIRunProp $Run 'startSnapshot'
+        if ($start -and $start.name) { $parent = [string]$start.name; $note = "Fix forward of $parent" }
+    }
+    $name = New-GISealedSnapshotName -Image $vm.Name -Existing $existing -FixForwardOf $parent
+    $desc = Format-GISnapshotDescription -RunId $Run.runId -Kbs $Kbs -Manifest $Manifest -Note $note
 
     if (-not $PSCmdlet.ShouldProcess($vm.Name, "Create snapshot $name")) { return }
     $snap = New-Snapshot -VM $vm -Name $name -Description $desc -Memory:$false -Quiesce:$false -Confirm:$false -ErrorAction Stop
@@ -181,6 +131,7 @@ function New-GIGoldenSnapshot {
         name      = $snap.Name
         createdAt = ([datetime]$snap.Created).ToString('o')
         manifest  = [pscustomobject]$mf
+        kbs       = @($Kbs)
     }
 }
 
@@ -300,28 +251,61 @@ function Get-GISnapshotChainText {
     return ($best -join ' > ')
 }
 
+function Get-GISnapshotKeepMap {
+    <#
+    .SYNOPSIS
+      id/name -> reason for every snapshot retention must keep: pool usage, state roles, the given run's snapshot.
+    #>
+    param([Parameter(Mandatory)] $State, [AllowEmptyCollection()] [string[]] $InUseNames = @(), $Run = $null)
+    $keep = @{}
+    foreach ($n in $InUseNames) { if ($n) { $keep[$n] = 'In use by a pool' } }
+    foreach ($r in (Get-GISnapshotRoles -State $State)) {
+        if ($r.Ref.id -and -not $keep.ContainsKey([string]$r.Ref.id)) { $keep[[string]$r.Ref.id] = $r.Reason }
+        if ($r.Ref.name -and -not $keep.ContainsKey([string]$r.Ref.name)) { $keep[[string]$r.Ref.name] = $r.Reason }
+    }
+    if ($Run -and $Run.PSObject.Properties['snapshot'] -and $Run.snapshot -and $Run.snapshot.id -and $Run.status -notin 'Failed', 'Rejected', 'TestFailed') {
+        if (-not $keep.ContainsKey([string]$Run.snapshot.id)) { $keep[[string]$Run.snapshot.id] = 'Current run' }
+    }
+    return $keep
+}
+
+function Update-GIRollbackSeed {
+    # Images that predate the state file: the rollback point is prod's parent when the pipeline made it.
+    param([Parameter(Mandatory)] [hashtable] $Config, [Parameter(Mandatory)] $State, [AllowEmptyCollection()] [object[]] $Snapshots)
+    if (-not $State.seedRollback -or -not $State.prod) { return $State }
+    # Walk up from prod past safety and drift snapshots to the previous seal; never the root
+    $byId = @{}; foreach ($x in $Snapshots) { $byId[[string]$x.Id] = $x }
+    $prod = $Snapshots | Where-Object { [string]$_.Id -eq [string]$State.prod.id -or $_.Name -eq $State.prod.name } | Select-Object -First 1
+    $seals = @(Get-GIManagedSnapshotPatterns -Config $Config | Where-Object { $_ -notlike 'pre-maint-*' -and $_ -notlike '*_drift*' })
+    $cur = if ($prod -and $prod.ParentId) { $byId[[string]$prod.ParentId] } else { $null }
+    $guard = 0
+    while ($cur -and $cur.ParentId -and $guard -lt 1000) {
+        if (@($seals | Where-Object { $cur.Name -like $_ }).Count) { $State.rollback = New-GISnapshotRef $cur.Id $cur.Name $null; break }
+        if ($cur.Name -notlike 'pre-maint-*' -and $cur.Name -notlike '*_drift*') { break }
+        $cur = $byId[[string]$cur.ParentId]; $guard++
+    }
+    $State.seedRollback = $false
+    Save-GISnapshotState -Config $Config -State $State
+    return $State
+}
+
 function Invoke-GISnapshotLifecycle {
     <#
     .SYNOPSIS
-      Applies retention to the golden VM's snapshots. Report-only unless Config.Snapshots.Prune is $true
-      and -ReportOnly is not set. Fails closed: if pool usage can't be read from Horizon, or a push is
-      pending, nothing is removed. Removes one snapshot at a time (oldest first), consolidates disks
-      after each, and stops on the first consolidation failure or pool whose snapshot no longer resolves.
-    .PARAMETER RunFinished
-      The run passed production PostCheck: its own pre-maint safety snapshot is no longer protected.
+      Applies retention to the golden VM's snapshots. Report-only unless Config.Snapshots.Prune is $true and -ReportOnly
+      is not set. Fails closed: if pool usage can't be read from Horizon, or a push is pending, nothing is removed.
+      Removes one snapshot at a time (oldest first), consolidates disks after each, and stops on the first consolidation
+      failure or pool whose snapshot no longer resolves.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)] [hashtable] $Config,
         $Run,
-        [switch] $ReportOnly,
-        [switch] $RunFinished
+        [switch] $ReportOnly
     )
     $cfg = $Config.Snapshots
     if (-not $cfg) { $cfg = @{} }
-    $keep = if ($cfg['Keep']) { [int]$cfg['Keep'] } else { 2 }
     $protectAncestors = if ($cfg.ContainsKey('ProtectAncestors')) { [bool]$cfg['ProtectAncestors'] } else { $true }
-    $mode = if ($cfg['Mode'] -in 'Tree', 'Chain') { [string]$cfg['Mode'] } else { 'Chain' }
     $prune = [bool]$cfg['Prune'] -and -not $ReportOnly
     $warnings = [System.Collections.Generic.List[string]]::new()
     $errors   = [System.Collections.Generic.List[string]]::new()
@@ -329,28 +313,24 @@ function Invoke-GISnapshotLifecycle {
     $vm = Get-VM -Name $Config.GoldenImage.VmName -ErrorAction Stop
     $snaps = @(Get-Snapshot -VM $vm -ErrorAction Stop | ConvertTo-GISnapshotInfo)
 
-    $protectedNames = [System.Collections.Generic.List[string]]::new()
+    $inUse = @()
     $pendingNames = @()
     $unresolvedBefore = @()
     $usageKnown = $true
     try {
         $usage = Get-GISnapshotUsage -Config $Config
-        foreach ($n in $usage.Current) { $protectedNames.Add($n) }
+        $inUse = @($usage.Current)
         $pendingNames = @($usage.Pending)
         $unresolvedBefore = @($usage.Unresolved)
     } catch {
         $usageKnown = $false
         $warnings.Add("Could not read pool snapshot usage from Horizon ($($_.Exception.Message)); pruning disabled for this run.")
     }
-    $lkg = Get-GILastKnownGood -Config $Config
-    $protectedIds = @()
-    if ($lkg) { $protectedIds += [string]$lkg.snapshotId; $protectedNames.Add([string]$lkg.snapshotName) }
-    if ($Run -and $Run.snapshot -and $Run.snapshot.id) { $protectedIds += [string]$Run.snapshot.id }
-    if (-not $RunFinished -and $Run -and $Run.safetySnapshot -and $Run.safetySnapshot.id) { $protectedIds += [string]$Run.safetySnapshot.id }
+    $state = Update-GIRollbackSeed -Config $Config -State (Get-GISnapshotState -Config $Config) -Snapshots $snaps
+    $keep = Get-GISnapshotKeepMap -State $state -InUseNames $inUse -Run $Run
 
-    $plan = @(Get-GISnapshotPruneCandidates -Snapshots $snaps -ProtectedIds $protectedIds `
-        -ProtectedNames @($protectedNames) -PendingNames $pendingNames -Keep $keep -ProtectAncestors $protectAncestors `
-        -Mode $mode -BaselinePatterns (Get-GIBaselineSnapshotPatterns -Config $Config))
+    $plan = @(Get-GISnapshotPruneCandidates -Snapshots $snaps -Keep $keep -PendingNames $pendingNames `
+        -ProtectAncestors $protectAncestors -ManagedPatterns (Get-GIManagedSnapshotPatterns -Config $Config))
 
     $depth = Get-GISnapshotChainDepth -Snapshots $snaps
     $maxDepth = if ($cfg['MaxChainDepth']) { [int]$cfg['MaxChainDepth'] } else { 10 }
@@ -410,7 +390,6 @@ function Invoke-GISnapshotLifecycle {
     })
     [pscustomobject]@{
         Mode          = if ($canDelete) { 'Prune' } else { 'ReportOnly' }
-        RetentionMode = $mode
         ChainDepth    = $depth
         Plan          = $plan
         Removed       = @($removed)
@@ -421,76 +400,6 @@ function Invoke-GISnapshotLifecycle {
         Warnings      = @($warnings)
         Errors        = @($errors)
     }
-}
-
-#----- Safety snapshots left by failed runs -----
-
-# A run in one of these states will never use its pre-maint safety snapshot again
-$script:GIFailedRunStatuses = @('Failed', 'Rejected', 'RolledBack', 'Cancelled', 'Missing')
-
-function Get-GIFailedRunSnapshots {
-    <#
-    .SYNOPSIS
-      Pure decision logic. Finds pre-maint-<RunId>[-HHmmss] snapshots of runs that failed, were rejected or rolled
-      back, or no longer exist (never the current run's, never a protected name), and the snapshot to revert to.
-    .DESCRIPTION
-      Input snapshots need Id, Name, Created, ParentId and IsCurrent. $RunStatus maps run id -> status ('Missing'
-      when the run file is gone). RevertTo is set only when the VM's current snapshot is a leftover: walking up
-      from it through leftovers, it's the oldest one, which holds the state before that failed run touched the VM.
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Snapshots,
-        [Parameter(Mandatory)] [hashtable] $RunStatus,
-        [string] $CurrentRunId = '',
-        [AllowEmptyCollection()] [string[]] $ProtectedNames = @()
-    )
-    $byId = @{}
-    foreach ($s in $Snapshots) { $byId[[string]$s.Id] = $s }
-    $leftover = @{}
-    foreach ($s in $Snapshots) {
-        if ([string]$s.Name -notmatch '^pre-maint-(\d{8}-\d{6})(-\d{6})?$') { continue }
-        $rid = $Matches[1]
-        if ($rid -eq $CurrentRunId -or $ProtectedNames -contains [string]$s.Name) { continue }
-        $status = if ($RunStatus.ContainsKey($rid) -and $RunStatus[$rid]) { [string]$RunStatus[$rid] } else { 'Missing' }
-        if ($script:GIFailedRunStatuses -notcontains $status) { continue }
-        $leftover[[string]$s.Id] = [pscustomobject]@{
-            Id = [string]$s.Id; Name = [string]$s.Name; Created = $s.Created; ParentId = $s.ParentId
-            RunId = $rid; RunStatus = $status; Raw = $(if ($s.PSObject.Properties['Raw']) { $s.Raw } else { $null })
-        }
-    }
-    $revertTo = $null
-    $cur = $Snapshots | Where-Object { $_.PSObject.Properties['IsCurrent'] -and $_.IsCurrent } | Select-Object -First 1
-    $guard = 0
-    while ($cur -and $leftover.ContainsKey([string]$cur.Id) -and $guard -lt 1000) {
-        $revertTo = $leftover[[string]$cur.Id]
-        $cur = if ($cur.ParentId) { $byId[[string]$cur.ParentId] } else { $null }
-        $guard++
-    }
-    [pscustomobject]@{
-        Leftovers = @($leftover.Values | Sort-Object { [datetime]$_.Created })
-        RevertTo  = $revertTo
-    }
-}
-
-function Get-GIFailedRunSnapshotPlan {
-    # Reads the golden VM's snapshots and the run files, then applies Get-GIFailedRunSnapshots.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [hashtable] $Config,
-        [Parameter(Mandatory)] $Run,
-        [Parameter(Mandatory)] $VM,
-        [AllowEmptyCollection()] [string[]] $ProtectedNames = @()
-    )
-    $snaps = @(Get-Snapshot -VM $VM -ErrorAction Stop | ConvertTo-GISnapshotInfo)
-    $status = @{}
-    foreach ($s in $snaps) {
-        if ([string]$s.Name -match '^pre-maint-(\d{8}-\d{6})(-\d{6})?$' -and -not $status.ContainsKey($Matches[1])) {
-            $rid = $Matches[1]
-            $status[$rid] = try { [string](Get-GIRun -Config $Config -RunId $rid).status } catch { 'Missing' }
-        }
-    }
-    Get-GIFailedRunSnapshots -Snapshots $snaps -RunStatus $status -CurrentRunId ([string]$Run.runId) -ProtectedNames $ProtectedNames
 }
 
 function ConvertTo-GIRetentionRecord {

@@ -177,6 +177,34 @@ Describe 'Image API' {
             (Api POST '/api/images/w11-gi-01/pools/PRD-W11/rollback' @{ logoffPolicy = 'NOPE' } -Options @{ RollbackRunner = $runner }).Code | Should -Be 400
             (Get-GIAudit -Config (Cfg) -Last 10 | Where-Object action -eq 'pool.rollback').Count | Should -BeGreaterThan 0
         }
+        It 'rolls back production as a whole to N-1 through the runner' {
+            $seen = @{}; $runner = { param($a) $seen.p = $a; [pscustomobject]@{ Pools = @('PRD-W11'); SnapshotName = 'GI-prev'; RolledBackFrom = 'GI-bad' } }.GetNewClosure()
+            (Api POST '/api/images/w11-gi-01/rollback' @{} -Options @{ RollbackProductionRunner = $runner }).Code | Should -Be 409
+            $ic = Get-GIImageConfig -Config (Cfg) -ImageId 'w11-gi-01'
+            $st = Get-GISnapshotState -Config $ic; $st.rollback = [pscustomobject]@{ id = 's1'; name = 'GI-prev'; runId = $null }; Save-GISnapshotState -Config $ic -State $st
+            $r = Api POST '/api/images/w11-gi-01/rollback' @{ logoffPolicy = 'FORCE_LOGOFF' } -Options @{ RollbackProductionRunner = $runner }
+            $r.Code | Should -Be 200
+            $r.Body.rolledBackFrom | Should -Be 'GI-bad'
+            $seen.p.ForceLogoff | Should -BeTrue
+            $seen.p.ContainsKey('SnapshotName') | Should -BeFalse
+            (Api POST '/api/images/w11-gi-01/rollback' @{} -Role Approver -Options @{ RollbackProductionRunner = $runner }).Code | Should -Be 403
+            (Get-GIAudit -Config (Cfg) -Last 10 | Where-Object action -eq 'production.rollback').Count | Should -BeGreaterThan 0
+        }
+        It 'queues fix forward and redo only for a run that failed on the test pool' {
+            $ic = Get-GIImageConfig -Config (Cfg) -ImageId 'w11-gi-01'
+            $r = New-GIRun -Config $ic; $r.status = 'Failed'; Save-GIRun -Config $ic -Run $r
+            (Api POST "/api/images/w11-gi-01/runs/$($r.runId)/fixforward" @{}).Code | Should -Be 409
+            $r.status = 'TestFailed'; $r.snapshot = [pscustomobject]@{ id = 'n'; name = 'W11_2026-11_sealed' }; Save-GIRun -Config $ic -Run $r
+            $ok = Api POST "/api/images/w11-gi-01/runs/$($r.runId)/fixforward" @{ forceReinstall = 'on' }
+            $ok.Code | Should -Be 202
+            $q = Get-GIPendingRunRequest -Config $ic
+            $q.fixForwardFrom | Should -Be $r.runId
+            $q.forceReinstall | Should -BeTrue
+            Remove-Item (Get-GIRequestPath $ic)
+            (Api POST "/api/images/w11-gi-01/runs/$($r.runId)/redo" @{}).Code | Should -Be 202
+            (Get-GIPendingRunRequest -Config $ic).redoFrom | Should -Be $r.runId
+            (Api POST '/api/images/w11-gi-01/runs/20990101-000000/redo' @{}).Code | Should -Be 404
+        }
         It 'Invoke-GIRollback marks the related run RolledBack' {
             $ic = Get-GIImageConfig -Config (Cfg) -ImageId 'w11-gi-01'
             $run = New-GIRun -Config $ic; $run.status = 'Completed'; Save-GIRun -Config $ic -Run $run
@@ -366,7 +394,6 @@ Describe 'Overview data: retention preview, last pushed, resumed steps (gaps 6 a
     AfterEach { Remove-Item $script:root -Recurse -Force -ErrorAction SilentlyContinue }
     It 'marks snapshots the next retention pass would remove, using the real decision function' {
         $ic = Get-GIImageConfig -Config (Cfg) -ImageId 'w11-gi-01'
-        $ic.Snapshots.Keep = 1; $ic.Snapshots.Mode = 'Chain'
         $snaps = @(
             [pscustomobject]@{ name = 'Baseline 1'; created = '2026-10-01T00:00:00'; id = 's1'; parentId = '' }
             [pscustomobject]@{ name = 'Baseline 2'; created = '2026-10-08T00:00:00'; id = 's2'; parentId = 's1' }
@@ -375,9 +402,13 @@ Describe 'Overview data: retention preview, last pushed, resumed steps (gaps 6 a
             [pscustomobject]@{ name = 'Manual keep'; created = '2026-10-23T00:00:00'; id = 's5'; parentId = 's4' })
         $pools = @([pscustomobject]@{ pool = 'TST-W11'; snapshot = 'Baseline 4'; pending = '' }, [pscustomobject]@{ pool = 'PRD-W11'; snapshot = 'Baseline 2'; pending = '' })
         $out = InModuleScope VDI-GIPipeline -Parameters @{ ic = $ic; snaps = $snaps; pools = $pools } { param($ic, $snaps, $pools) Get-GILiveOutsideRetention -ImageConfig $ic -Snapshots $snaps -Pools $pools -LastKnownGood '' }
-        # Keep 1: Baseline 4 is the newest and in use, Baseline 2 is in use, Baseline 1 is the root, 'Manual keep' is not a pipeline snapshot. Only Baseline 3 goes.
+        # Baseline 4 and 2 are in use, Baseline 1 is the root, 'Manual keep' is not a pipeline snapshot. Only Baseline 3 goes.
         @($out | ForEach-Object { $_.name }) | Should -Be @('Baseline 3')
-        @($out)[0].reason | Should -Be 'Older than retention'
+        @($out)[0].reason | Should -Be 'No pool uses it and it is not the rollback point'
+        # Recorded as the rollback point (N-1), it stays
+        $st = Get-GISnapshotState -Config $ic; $st.rollback = [pscustomobject]@{ id = 's3'; name = 'Baseline 3'; runId = $null }; Save-GISnapshotState -Config $ic -State $st
+        $out2 = InModuleScope VDI-GIPipeline -Parameters @{ ic = $ic; snaps = $snaps; pools = $pools } { param($ic, $snaps, $pools) Get-GILiveOutsideRetention -ImageConfig $ic -Snapshots $snaps -Pools $pools -LastKnownGood '' }
+        @($out2) | Should -BeNullOrEmpty
     }
     It 'adds outsideRetention to the live answer only when vCenter and Horizon both answered' {
         $vc = { param($n, $w, $a, $t) if ($n -eq 'vCenter') { @{ Ok = $true; Data = [pscustomobject]@{ power = 'PoweredOff'; snapshots = @([pscustomobject]@{ name = 'Baseline 1'; created = '2026-10-01T00:00:00'; isCurrent = $false; id = 's1'; parentId = '' }) } } } else { @{ Ok = $false; Error = 'Horizon down' } } }

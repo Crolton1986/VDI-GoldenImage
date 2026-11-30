@@ -125,11 +125,30 @@ Describe 'New-GIRunRequest' {
     }
 
     It 'carries the start snapshot and run options in the request' {
-        New-GIRunRequest -Config $cfg -Action All -StartSnapshot 'Baseline' -SkipSafetySnapshot -ForceReinstall -RequestedBy 'a' | Out-Null
+        New-GIRunRequest -Config $cfg -Action All -StartSnapshot 'Baseline' -ForceReinstall -RequestedBy 'a' | Out-Null
         $j = Get-Content $reqPath -Raw | ConvertFrom-Json
         $j.startSnapshot | Should -Be 'Baseline'
-        $j.skipSafetySnapshot | Should -BeTrue
         $j.forceReinstall | Should -BeTrue
+        $j.PSObject.Properties.Name | Should -Not -Contain 'skipSafetySnapshot'
+    }
+
+    It 'queues fix forward and redo only for a run that failed on the test pool' {
+        { New-GIRunRequest -Config $cfg -Action All -FixForwardFrom $runId -RequestedBy 'a' } | Should -Throw "*fix forward and redo only follow*"
+        $r = Get-GIRun -Config $cfg -RunId $runId
+        $r.status = 'TestFailed'
+        $r.snapshot = [pscustomobject]@{ id = 'snap-9'; name = 'W11_2026-11_sealed' }
+        Save-GIRun -Config $cfg -Run $r
+        { New-GIRunRequest -Config $cfg -Action All -FixForwardFrom $runId -StartSnapshot 'Baseline' -RequestedBy 'a' } | Should -Throw '*leave the start snapshot empty*'
+        { New-GIRunRequest -Config $cfg -Action FromStage -Stage TestPush -RunId $runId -RedoFrom $runId -RequestedBy 'a' } | Should -Throw '*start a new run*'
+        New-GIRunRequest -Config $cfg -Action All -FixForwardFrom $runId -RequestedBy 'a' | Out-Null
+        (Get-Content $reqPath -Raw | ConvertFrom-Json).fixForwardFrom | Should -Be $runId
+    }
+
+    It 'queues a production rollback without a pool name' {
+        New-GIRunRequest -Config $cfg -Action Rollback -RequestedBy 'a' | Out-Null
+        $j = Get-Content $reqPath -Raw | ConvertFrom-Json
+        $j.action | Should -Be 'Rollback'
+        $j.pool | Should -BeNullOrEmpty
     }
 
     It 'refuses a start snapshot on anything but a new run, and bad snapshot names' {

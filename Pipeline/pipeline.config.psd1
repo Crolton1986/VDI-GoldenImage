@@ -25,6 +25,7 @@
     WindowsUpdate     = @{ Enabled = $true; MaxPasses = 5 }
     FinalizeAction    = 'Finalize'
     PowerOffTimeoutMin = 90
+    RevertOnFailure    = $true   # a failed Maintain: collect guest logs, power off, revert to the start snapshot
     ActionTimeoutMin  = 60    # minutes per package install before it's stopped and the step fails
     GuestWorkDir      = 'C:\ProgramData\VDI\Pipeline'   # pipeline-owned guest folder; deleted by CleanupGuest
     Watcher = @{ LogPollSec = 10; IdlePollSec = 60; StatusPollSec = 60; WatchingWindowSec = 30
@@ -48,13 +49,15 @@
     MaxRecreateAttempts = 2
   }
 
-  # Snapshot naming and retention (Prune = $false => report only). Runs after production PostCheck passes.
-  # Names: '<NamePrefix> yy.MM.dd.HHmm'. Mode Chain keeps: root (Master) > previous Baseline > production Baseline.
-  # ProtectAncestors: Chain = keep parents of a pending push; Tree = keep parents of any in-use snapshot.
+  # Snapshot lifecycle. New snapshots: '<VM>_<yyyy-MM>_sealed' (fix forward: '<parent>.1'); drift: '<VM>_<yyyy-MM-dd>_drift'.
+  # Kept: root > rollback (N-1) > production (N), plus anything a pool uses, one in testing and any tagged rolled back.
+  # Cleanup runs off-hours inside CleanupWindow once production moved (Prune = $false => report only).
+  # NamePrefix only matters for snapshots named by earlier versions ('<NamePrefix> yy.MM.dd.HHmm'), which cleanup may remove.
+  # ProtectAncestors: keep every parent of a snapshot a push is still pending for.
   Snapshots = @{
-    NamePrefix = 'Baseline'; Mode = 'Chain'; Keep = 2; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true
+    NamePrefix = 'Baseline'; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true
     ConsolidateTimeoutMin = 60; MinFreeSpacePercent = 15
-    CleanupFailedRuns = $true   # revert to / remove pre-maint snapshots of failed runs at the start of Maintain
+    CleanupWindow = @{ Start = '01:00'; End = '05:00' }
   }
 
   # Production promotion behaviour

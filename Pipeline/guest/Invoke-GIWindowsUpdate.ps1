@@ -9,7 +9,7 @@ param(
     [string] $Criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"
 )
 $result = [ordered]@{ startedAt = (Get-Date).ToString('o'); found = 0; installed = 0; failed = 0
-                      rebootRequired = $false; resultCode = $null; titles = @(); error = $null; finishedAt = $null }
+                      rebootRequired = $false; resultCode = $null; titles = @(); kbs = @(); error = $null; finishedAt = $null }
 try {
     $session  = New-Object -ComObject Microsoft.Update.Session
     $searcher = $session.CreateUpdateSearcher()
@@ -33,7 +33,10 @@ try {
         $result.resultCode = $inst.ResultCode          # 2 = Succeeded, 3 = SucceededWithErrors, 4 = Failed
         $result.rebootRequired = [bool]$inst.RebootRequired
         for ($i = 0; $i -lt $toInstall.Count; $i++) {
-            if ($inst.GetUpdateResult($i).ResultCode -eq 2) { $result.installed++ } else { $result.failed++ }
+            if ($inst.GetUpdateResult($i).ResultCode -eq 2) {
+                $result.installed++
+                foreach ($kb in @($toInstall.Item($i).KBArticleIDs)) { if ($kb) { $result.kbs += "KB$kb" } }
+            } else { $result.failed++ }
         }
     }
     # Pending reboot from earlier installs also counts

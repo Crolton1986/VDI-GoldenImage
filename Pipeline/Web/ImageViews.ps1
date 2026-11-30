@@ -42,6 +42,7 @@ function Get-GIImageChipSpec {
     $last = $Summary.lastRun
     if (-not $last) { return @{ Text = 'Never run'; Variant = 'idle' } }
     if ($last.status -in 'Failed') { return @{ Text = 'Failed'; Variant = 'bad' } }
+    if ($last.status -eq 'TestFailed') { return @{ Text = 'Test failed'; Variant = 'bad' } }
     if ($last.status -eq 'RolledBack') { return @{ Text = 'Rolled back'; Variant = 'warn' } }
     if ($Final) { return @{ Text = 'Up to date'; Variant = 'ok' } }
     return @{ Text = 'Checking...'; Variant = 'idle' }
@@ -160,8 +161,7 @@ function New-GIStartRunDialog {
     $body = "<p>This powers on $(ConvertTo-GIHtml $Summary.vm), installs updates and packages, and pushes the new snapshot to the test pool $(ConvertTo-GIHtml $Summary.testPool). Nothing reaches production until someone approves.</p>"
     $sid = ConvertTo-GIHtml $Summary.id
     $body += "<details class=""field""><summary>Advanced options</summary>" +
-        "<div class=""field""><label for=""sr-snap-$sid"">Start from snapshot</label><input type=""text"" id=""sr-snap-$sid"" name=""startSnapshot"" maxlength=""80"" autocomplete=""off""><div class=""help"">Optional. Exact snapshot name. The golden VM is reverted to it before anything else happens. Leave empty to start from whatever snapshot the VM is on now.</div></div>" +
-        "<div class=""field""><label><input type=""checkbox"" name=""skipSafetySnapshot"" value=""on""> Don't create a pre-maint safety snapshot</label><div class=""help"">The snapshot the run starts from becomes the revert point if the run fails.</div></div>" +
+        "<div class=""field""><label for=""sr-snap-$sid"">Start from snapshot</label><input type=""text"" id=""sr-snap-$sid"" name=""startSnapshot"" maxlength=""80"" autocomplete=""off""><div class=""help"">Optional. Exact snapshot name. The golden VM is reverted to it before anything else happens, and back to it if the run fails before its snapshot. Leave empty to start from the production snapshot.</div></div>" +
         "<div class=""field""><label><input type=""checkbox"" name=""forceReinstall"" value=""on""> Force reinstall of the selected packages</label><div class=""help"">Reinstalls each package even when the installed version is already current. Use it to repair a broken install or its settings.</div></div></details>"
     New-GIModal -Id "dlg-start-$($Summary.id)" -Title "Start a full run for $($Summary.name)?" -BodyHtml $body -ConfirmLabel 'Start run' -Api "POST /api/images/$($Summary.id)/runs" -Then 'reload'
 }
@@ -253,7 +253,7 @@ function Get-GIImageSettingsLink { param($Summary, [string]$Section = '') "/imag
 function New-GIImageOverviewPage {
     [CmdletBinding()]
     [OutputType([string])]
-    param([Parameter(Mandatory)]$Summary, [Parameter(Mandatory)]$Ctx, [int]$SnapshotsKept = 0, [string]$Notice = '', [hashtable]$LastPushed = @{}, $Prune = $null)
+    param([Parameter(Mandatory)]$Summary, [Parameter(Mandatory)]$Ctx, [string]$Notice = '', [hashtable]$LastPushed = @{}, $Prune = $null)
     $id = ConvertTo-GIHtml $Summary.id
     $act = $Summary.activeRun; $last = $Summary.lastRun
     $head = New-GIImageHeader -Summary $Summary -Ctx $Ctx -Tab overview
@@ -263,8 +263,8 @@ function New-GIImageOverviewPage {
     if ($act) {
         $strip = "<div class=""strip""><span>Run <a class=""mono"" href=""/images/$id/runs/$(ConvertTo-GIHtml $act.runId)"">$(ConvertTo-GIHtml $act.runId)</a> $(New-GIChip -Text $(if ($act.status -eq 'AwaitingApproval') { 'Awaiting approval' } else { 'Running' }) -Variant $(if ($act.status -eq 'AwaitingApproval') { 'warn' } else { 'run' })) $(ConvertTo-GIHtml (Get-GIStageCaption $act))</span>$(New-GIButton -Label 'Current run' -Small -Href "/images/$id/runs/$(ConvertTo-GIHtml $act.runId)")</div>"
     } elseif ($last) {
-        $variant = switch ($last.status) { 'Failed' { 'bad' } 'Rejected' { 'bad' } 'RolledBack' { 'warn' } default { 'ok' } }
-        $text = switch ($last.status) { 'Completed' { 'Succeeded' } 'Scheduled' { 'Scheduled' } 'RolledBack' { 'Rolled back' } default { [string]$last.status } }
+        $variant = switch ($last.status) { 'Failed' { 'bad' } 'Rejected' { 'bad' } 'TestFailed' { 'bad' } 'RolledBack' { 'warn' } default { 'ok' } }
+        $text = switch ($last.status) { 'Completed' { 'Succeeded' } 'Scheduled' { 'Scheduled' } 'RolledBack' { 'Rolled back' } 'TestFailed' { 'Test failed' } default { [string]$last.status } }
         $strip = "<div class=""strip""><span>Last run <a class=""mono"" href=""/images/$id/runs/$(ConvertTo-GIHtml $last.runId)"">$(ConvertTo-GIHtml $last.runId)</a> $(New-GIChip -Text $text -Variant $variant) $(Format-GIDate $last.updatedAt)</span><span>Next run $(ConvertTo-GIHtml $Summary.schedule.day) $(ConvertTo-GIHtml $Summary.schedule.time)</span></div>"
     } else {
         $strip = "<div class=""strip""><span>No runs yet. The first run patches the guest, takes a snapshot, and pushes it to the test pool. Pools show ""No image pushed yet"" until then.</span></div>"
@@ -286,9 +286,16 @@ function New-GIImageOverviewPage {
         }
         "<tr data-pool=""$pn"" data-test=""$($test.ToString().ToLower())""><td>$pn$(if ($test) { ' <span class="muted">(test)</span>' })</td><td class=""mono"" data-col=""snapshot"">$(New-GISkeleton -Label 'Snapshot' -Width 120)</td><td data-col=""state"">$(New-GISkeleton -Label 'State' -Width 60)</td><td data-col=""pushed"" class=""muted"">$pushed</td><td class=""right"">$act2</td></tr>"
     }
-    $pools = New-GICard -Title 'Pools' -BodyHtml "<div class=""tablewrap""><table class=""poolsfull""><thead><tr><th scope=""col"">Pool</th><th scope=""col"">Snapshot</th><th scope=""col"">State</th><th scope=""col"">Last pushed</th><th scope=""col""><span class=""sr-only"">Actions</span></th></tr></thead><tbody>$(@($poolRows) -join '')</tbody></table></div>"
-    $keep = if ($SnapshotsKept -gt 0) { "Retention keeps the last $SnapshotsKept golden image snapshots. Older ones are removed after each run." } else { 'Retention settings are on the Snapshots section of this image''s settings.' }
-    $keep += ' Snapshots marked Outside retention are the ones the next retention pass would remove.'
+    $rbAll = ''
+    if ($Ctx.IsAdmin -and @($Summary.productionPools).Count) {
+        $rbTarget = [string](Get-GIWatcherProp $Summary 'rollbackSnapshot' '')
+        $rbReason = if ($rbTarget) { $busyReason } else { 'No rollback snapshot (N-1) is recorded yet' }
+        $rbAll = "<div class=""btnrow"">$(New-GIButton -Label 'Roll back production' -Variant dangerline -Small -OpensDialog 'dlg-rollback-prod' -Disabled:($locked -or -not $rbTarget) -Reason $rbReason)</div>"
+    }
+    $pools = New-GICard -Title 'Pools' -BodyHtml "<div class=""tablewrap""><table class=""poolsfull""><thead><tr><th scope=""col"">Pool</th><th scope=""col"">Snapshot</th><th scope=""col"">State</th><th scope=""col"">Last pushed</th><th scope=""col""><span class=""sr-only"">Actions</span></th></tr></thead><tbody>$(@($poolRows) -join '')</tbody></table></div>$rbAll"
+    $keep = 'Pools decide which snapshots live: the root, every snapshot a pool uses, the production snapshot, its rollback point (N-1), one in testing and any tagged rolled back are kept. The off-hours cleanup after a production push removes the rest.'
+    $keep += ' Snapshots marked Outside retention are the ones the next cleanup would remove.'
+    if ([bool](Get-GIWatcherProp $Summary 'cleanupDue' $false)) { $keep += ' A cleanup is due and runs in the next cleanup window.' }
     if ($null -ne $Prune -and -not [bool]$Prune) { $keep += ' Pruning is off, so nothing is removed until you turn it on under Settings, Snapshots.' }
     $snaps = New-GICard -Title 'Snapshots' -BodyHtml "<div class=""tablewrap""><table><thead><tr><th scope=""col"">Snapshot</th><th scope=""col"">Created</th><th scope=""col"">Used by</th><th scope=""col"">Tag</th><th scope=""col""><span class=""sr-only"">Actions</span></th></tr></thead><tbody id=""gi-snap-rows""><tr><td colspan=""5"">$(New-GISkeleton -Label 'Snapshots' -Width 200)</td></tr></tbody></table></div><p class=""muted small"">$(ConvertTo-GIHtml $keep)</p>"
     # Right column
@@ -306,7 +313,12 @@ function New-GIImageOverviewPage {
         $dialogs += New-GIModal -Id 'dlg-power-on' -Title "Power on $($Summary.vm)?" -BodyHtml '<p>The guest VM starts. Nothing else changes.</p><input type="hidden" name="action" value="on">' -ConfirmLabel 'Power on' -Api "POST /api/images/$id/vm/power" -Then inline -DoneText "Power on requested for $($Summary.vm). The state below updates in a few seconds."
         $dialogs += New-GIModal -Id 'dlg-power-off' -Title "Power off $($Summary.vm)?" -BodyHtml '<p>The guest operating system is asked to shut down. Unsaved work in the guest is lost.</p><input type="hidden" name="action" value="off">' -ConfirmLabel 'Power off' -ConfirmVariant danger -Api "POST /api/images/$id/vm/power" -Then inline -DoneText "Shutdown requested for $($Summary.vm). The state below updates in a few seconds."
         $dialogs += New-GIModal -Id 'dlg-revert' -Title "Revert $($Summary.vm) to a snapshot?" -ConfirmLabel 'Revert VM' -ConfirmVariant danger -Api "POST /api/images/$id/vm/revert" -Then inline -DoneText 'Revert requested. The state below updates in a few seconds.' -BodyHtml "<p>Snapshot: <span class=""mono"" data-fill=""snapshot""></span>. The VM's current state and every change since that snapshot will be lost. This cannot be undone.</p><input type=""hidden"" name=""snapshot"" value=""""><div class=""field""><label for=""rv-confirm"">Type <strong>$(ConvertTo-GIHtml $Summary.name)</strong> to confirm</label><input type=""text"" id=""rv-confirm"" autocomplete=""off"" data-must-match=""$(ConvertTo-GIHtml $Summary.name)""></div>"
-        $dialogs += New-GIModal -Id 'dlg-rollback' -Title 'Roll back a pool?' -ConfirmLabel 'Roll back' -ConfirmVariant danger -Api "POST /api/images/$id/pools/x/rollback" -Then inline -DoneText 'Rollback scheduled. The pool state below updates as Horizon starts the push.' -BodyHtml "<p>Pool: <strong data-fill=""pool""></strong>. The pool is pushed to the snapshot you pick. This does not create a run.</p><div class=""field""><label for=""rb-snap"">Snapshot</label><select id=""rb-snap"" name=""snapshot""><option value="""">Last known good</option></select></div><div class=""field""><label><input type=""checkbox"" name=""forceLogoff"" value=""on""> Force logoff</label><div class=""help"">Ends active sessions on this pool.</div></div><div class=""field""><label for=""rb-start"">Start</label><input type=""datetime-local"" id=""rb-start"" name=""startTime""><div class=""help"">Leave empty to start now.</div></div><div class=""field""><label for=""rb-confirm"">Type the pool name to confirm</label><input type=""text"" id=""rb-confirm"" autocomplete=""off"" data-must-match=""""></div>"
+        if ([string](Get-GIWatcherProp $Summary 'rollbackSnapshot' '')) {
+            $rbs = ConvertTo-GIHtml ([string](Get-GIWatcherProp $Summary 'rollbackSnapshot' ''))
+            $prodNames = ConvertTo-GIHtml (@($Summary.productionPools) -join ', ')
+            $dialogs += New-GIModal -Id 'dlg-rollback-prod' -Title 'Roll back production?' -ConfirmLabel 'Roll back production' -ConfirmVariant danger -Api "POST /api/images/$id/rollback" -Then reload -BodyHtml "<p>Every production pool ($prodNames) is pushed back to <span class=""mono"">$rbs</span>. The snapshot they are on now is tagged rolled back and kept, so you can inspect it or fix forward from it. The golden VM is not touched.</p><div class=""field""><label for=""rbp-policy"">Logoff policy</label><select id=""rbp-policy"" name=""logoffPolicy""><option value=""WAIT_FOR_LOGOFF"">Wait for logoff</option><option value=""FORCE_LOGOFF"">Force logoff</option></select></div><div class=""field""><label for=""rbp-confirm"">Type <strong>rollback</strong> to confirm</label><input type=""text"" id=""rbp-confirm"" autocomplete=""off"" data-must-match=""rollback""></div>"
+        }
+        $dialogs += New-GIModal -Id 'dlg-rollback' -Title 'Roll back a pool?' -ConfirmLabel 'Roll back' -ConfirmVariant danger -Api "POST /api/images/$id/pools/x/rollback" -Then inline -DoneText 'Rollback scheduled. The pool state below updates as Horizon starts the push.' -BodyHtml "<p>Pool: <strong data-fill=""pool""></strong>. The pool is pushed to the snapshot you pick. This does not create a run.</p><div class=""field""><label for=""rb-snap"">Snapshot</label><select id=""rb-snap"" name=""snapshot""><option value="""">Rollback snapshot (N-1)</option></select></div><div class=""field""><label><input type=""checkbox"" name=""forceLogoff"" value=""on""> Force logoff</label><div class=""help"">Ends active sessions on this pool.</div></div><div class=""field""><label for=""rb-start"">Start</label><input type=""datetime-local"" id=""rb-start"" name=""startTime""><div class=""help"">Leave empty to start now.</div></div><div class=""field""><label for=""rb-confirm"">Type the pool name to confirm</label><input type=""text"" id=""rb-confirm"" autocomplete=""off"" data-must-match=""""></div>"
     }
     $cols = "<div class=""twocol""><div class=""col main"">$pools$snaps</div><div class=""col side"">$vmCard$sched</div></div>"
     $body = "$head$noticeHtml$liveErr$strip$cols$dialogs<script>$(Get-GIOverviewScript -ImageId $Summary.id -IsAdmin ([bool]$Ctx.IsAdmin) -Locked $locked)</script>"
@@ -344,8 +356,8 @@ function New-GIImageRunsPage {
     }
     $rows = foreach ($r in @($Runs)) {
         $rid = ConvertTo-GIHtml $r.runId
-        $variant = switch ($r.status) { 'Failed' { 'bad' } 'Rejected' { 'bad' } 'AwaitingApproval' { 'warn' } 'RolledBack' { 'warn' } 'Running' { 'run' } default { 'ok' } }
-        $text = switch ($r.status) { 'Completed' { 'Succeeded' } 'AwaitingApproval' { 'Awaiting approval' } 'RolledBack' { 'Rolled back' } default { [string]$r.status } }
+        $variant = switch ($r.status) { 'Failed' { 'bad' } 'Rejected' { 'bad' } 'TestFailed' { 'bad' } 'AwaitingApproval' { 'warn' } 'RolledBack' { 'warn' } 'Running' { 'run' } default { 'ok' } }
+        $text = switch ($r.status) { 'Completed' { 'Succeeded' } 'AwaitingApproval' { 'Awaiting approval' } 'RolledBack' { 'Rolled back' } 'TestFailed' { 'Test failed' } default { [string]$r.status } }
         $active = if ($r.status -in 'Running', 'AwaitingApproval') { " data-active-run=""$rid""" } else { '' }
         $dur = Format-GIDuration $r.createdAt $(if ($r.status -in 'Running', 'AwaitingApproval') { $null } else { $r.updatedAt })
         $snap = if ($r.snapshot) { "<span class=""mono"">$(ConvertTo-GIHtml $r.snapshot)</span>" } else { '<span class="muted">None</span>' }

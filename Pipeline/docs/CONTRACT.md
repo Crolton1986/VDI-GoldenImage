@@ -16,11 +16,13 @@ Pipeline/
   src/Logging.ps1          # Write-GILog
   src/Report.ps1           # HTML report + email
   src/Rest.ps1             # Horizon + App Volumes REST sessions
-  src/Snapshot.ps1         # snapshot creation + retention
+  src/Snapshot.ps1         # snapshot creation + retention rules
+  src/SnapshotState.ps1    # lifecycle: state roles, naming, drift, revert on failure, lane 3/4, cleanup
   src/Stages.ps1           # stage implementations
   src/Approval.ps1         # approval/promotion/rollback
   state/<RunId>.json       # one file per run
-  state/lastKnownGood.json # last snapshot that passed validation AND was promoted
+  state/lastKnownGood.json # last snapshot that passed validation AND was promoted (kept for compatibility)
+  state/snapshots.json     # snapshot roles: prod, rollback (N-1), testing, rolledBack, abandoned, cleanupDue
   reports/<RunId>.html
   logs/<RunId>.log
   Web/Start-GIDashboard.ps1
@@ -58,10 +60,11 @@ Writes are atomic: write `<file>.tmp` then `Move-Item -Force` over the target.
     "Promote":   { "status": "Pending", ... },
     "PostCheck": { "status": "Pending", ... }
   },
-  "safetySnapshot": { "id": "VirtualMachineSnapshot-snapshot-123", "name": "pre-maint-20261124-213005" },
+  "startSnapshot": { "id": "VirtualMachineSnapshot-snapshot-123", "name": "W11-GI-01_2026-10_sealed" },
+  "drift": null,
   "snapshot": {
     "id": "VirtualMachineSnapshot-snapshot-124",
-    "name": "GI-20261124-213005",
+    "name": "W11-GI-01_2026-11_sealed",
     "createdAt": "...",
     "manifest": { "VmTools": "12.5.0", "Horizon": "2512.0.0", "AppVolumes": "4.17.0", "FSLogix": "2.9.8884", "MsTeams": "25.1.0" }
   },
@@ -97,8 +100,35 @@ Writes are atomic: write `<file>.tmp` then `Move-Item -Force` over the target.
 ### `state/lastKnownGood.json`
 
 ```json
-{ "goldenVm": "W11-GI-01", "snapshotId": "...", "snapshotName": "GI-...", "runId": "...", "promotedAt": "..." }
+{ "goldenVm": "W11-GI-01", "snapshotId": "...", "snapshotName": "W11-GI-01_2026-11_sealed", "runId": "...", "promotedAt": "..." }
 ```
+
+Still written on promotion. `Get-GILastKnownGood` now reads the `prod` role from `snapshots.json` (and `promotedAt` from this file).
+
+### `state/snapshots.json`
+
+```json
+{
+  "schemaVersion": 1,
+  "prod":     { "id": "...", "name": "W11-GI-01_2026-11_sealed", "runId": "20261124-213005" },
+  "rollback": { "id": "...", "name": "W11-GI-01_2026-10_sealed", "runId": null },
+  "testing":  null,
+  "rolledBack": [ { "id": "...", "name": "...", "runId": "...", "at": "..." } ],
+  "abandoned":  [ { "id": "...", "name": "...", "runId": "..." } ],
+  "cleanupDue": true, "cleanupDueSince": "...", "seedRollback": false,
+  "lastCleanup": { "at": "...", "mode": "Prune", "removed": [ "..." ], "chain": "Base > N-1 > N", "attention": [] }
+}
+```
+
+- Snapshot stage: `testing` = the new seal (a fix-forward seal moves its parent to `abandoned`).
+- PostCheck passed: `rollback` = old `prod`, `prod` = N, `testing` = null, `cleanupDue` = true.
+- Reject or Redo: `testing` moves to `abandoned`, `cleanupDue` = true.
+- Production rollback: old `prod` appended to `rolledBack`, `prod` = the snapshot rolled back to, `rollback` = null.
+- Cleanup clears `cleanupDue` after a clean Prune or a ReportOnly pass, and drops removed names from `abandoned`.
+- First read on an image without the file: `prod` from `lastKnownGood.json`, `seedRollback` = true; the next lifecycle pass sets
+  `rollback` to the nearest sealed or legacy Baseline above prod, skipping `pre-maint-*` and drift snapshots, never the root.
+- Run statuses add `TestFailed` (Validate failed; test pool pushed back; `run.testFailed = { at, testPool, resolution }`,
+  `resolution = { action: FixForward|Redo, runId, at }` once followed up). Runs also carry `revertedOnFailure` (lane 2).
 
 ## State API (src/State.ps1)
 
@@ -110,7 +140,9 @@ Writes are atomic: write `<file>.tmp` then `Move-Item -Force` over the target.
 | `Save-GIRun -Config -Run` | Sets `updatedAt`, atomic write |
 | `Set-GIStage -Config -Run -Stage <name> -Status <enum> [-Message] [-Data <hashtable>]` | Sets timestamps (`Running` sets startedAt, terminal statuses set endedAt), updates `currentStage`; `Failed` also sets run `status=Failed` and `error`; saves |
 | `Set-GIProgress -Config -Run -Message` | Sets `progress`, saves (used for long waits so the dashboard shows live detail) |
-| `Get-GILastKnownGood -Config` / `Set-GILastKnownGood -Config -Run` | Read/write lastKnownGood.json; Get returns `$null` if absent |
+| `Get-GILastKnownGood -Config` / `Set-GILastKnownGood -Config -Run` | Get: the `prod` role, `$null` if none. Set: writes lastKnownGood.json and promotes the run's snapshot in snapshots.json |
+| `Get-GISnapshotState` / `Save-GISnapshotState` | Read (with migration) / write snapshots.json |
+| `Set-GITestingSnapshot`, `Set-GIPromotedSnapshot`, `Set-GIAbandonedSnapshot` | Role transitions listed above |
 
 `-Config` is the hashtable from `Get-GIConfig`; state path = `Config.Paths.State` (relative paths resolve against the Pipeline folder).
 
@@ -151,8 +183,9 @@ Writes are atomic: write `<file>.tmp` then `Move-Item -Force` over the target.
     AutoRecreateStuckMachines = $true    # test pool only: delete stuck clones so Horizon provisions fresh ones
     MaxRecreateAttempts = 2
   }
-  Snapshots = @{ NamePrefix = 'Baseline'; Mode = 'Chain'; Keep = 2; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true
-                ConsolidateTimeoutMin = 60; MinFreeSpacePercent = 15; CleanupFailedRuns = $true }   # Prune=$false => report only
+  Snapshots = @{ NamePrefix = 'Baseline'; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true   # Prune=$false => report only
+                ConsolidateTimeoutMin = 60; MinFreeSpacePercent = 15
+                CleanupWindow = @{ Start = '01:00'; End = '05:00' } }   # NamePrefix: legacy '<prefix> yy.MM.dd.HHmm' names only
   Promotion = @{
     AutoPromote = $false
     MaintenanceWindow = @{ Days = @('Saturday'); StartTime = '22:00' }   # next window used when no -StartTime given
@@ -374,16 +407,25 @@ Background steps run as `pwsh -NoProfile -File Pipeline/Invoke-GISetupStep.ps1 -
 ## Maintain sub-steps
 
 `run.stages.Maintain.steps` is rebuilt at the start of every Maintain attempt from the config:
-`RevertToStart, RevertFailedRun, SafetySnapshot, RemoveFailedRunSnapshots, PowerOn, CopyScript, CopyInstallers, StartWatcher, EnableUpdates, WindowsUpdate, Pkg:<Action>..., Reboot, Manifest, CollectGuestLogs, CleanupGuest, Finalize, PowerOff`.
+`DriftCheck, RevertToStart, PowerOn, CopyScript, CopyInstallers, StartWatcher, EnableUpdates, WindowsUpdate, Pkg:<Action>..., Reboot, Manifest, CollectGuestLogs, CleanupGuest, Finalize, PowerOff`.
 
-**Run options** (`run.options`, set when the run is queued: `Invoke-GIPipeline.ps1 -StartSnapshot <name> -SkipSafetySnapshot -ForceReinstall`, or the Advanced options of the Start run dialog):
-`startSnapshot` makes `RevertToStart` revert the powered-off golden VM to that snapshot (exact name or id) before anything else; without it the step is `Skipped`. `skipSafetySnapshot` makes `SafetySnapshot` take no `pre-maint-*` snapshot and record the snapshot the VM is on as `safetySnapshot` with `adopted: true`. `forceReinstall` adds `-Force` to every `Pkg:*` guest action, so the guest script reinstalls even when the installed version is current. `run.startSnapshot` ({ id, name }) is the snapshot the run started from (set by Preflight, updated by `RevertToStart`).
+**Run options** (`run.options`, set when the run is queued: `Invoke-GIPipeline.ps1 -StartSnapshot <name> -ForceReinstall -FixForwardFrom <runId>`, or the Advanced options of the Start run dialog):
+`DriftCheck` reads vCenter events (VmPoweredOnEvent, VmReconfiguredEvent, VmGuestRebootEvent, VmResettingEvent) on the VM after
+max(current snapshot created, last revert). Any, or unreadable events, take `<VM>_<yyyy-MM-dd>_drift` and set `run.drift = { id, name, after, reason }`.
+`RevertToStart` always applies: it goes to `startSnapshot` (exact name or id) when given, else the drift snapshot, else the `prod` role, else stays
+on the current snapshot. `fixForwardFrom` (set by `-FixForwardFrom` / the Fix forward button) starts on that run's snapshot and names the seal
+`<parent>.N`. `forceReinstall` adds `-Force` to every `Pkg:*` guest action, so the guest script reinstalls even when the installed version is current. `run.startSnapshot` ({ id, name }) is the snapshot the run started from (set by Preflight, updated by `RevertToStart`).
 EnableUpdates, WindowsUpdate and Pkg:* run inside the guest watcher (next section); the host mirrors them.
-Steps that don't apply are `Skipped` with the reason as message. `resumable` steps (RevertFailedRun, SafetySnapshot, RemoveFailedRunSnapshots, EnableUpdates,
+Steps that don't apply are `Skipped` with the reason as message. `resumable` steps (DriftCheck, RevertToStart, EnableUpdates,
 WindowsUpdate, Pkg:*) that succeeded before the resume point keep their result on a retry and aren't run again;
 all other steps run on every attempt. Resume happens when the previous attempt left a step Failed or Running, or
 when `-FromStep` is given. A snapshot revert task on the VM (vCenter event `VirtualMachine.revertToSnapshot` or
 `revertToCurrentSnapshot`) since the earliest recorded step start forces a full restart.
+
+On a failed step (not CollectGuestLogs/CleanupGuest) once the VM was powered on: guest logs are collected, then with
+`GoldenImage.RevertOnFailure` (default `$true`) `Invoke-GIMaintainFailureRecovery` shuts the guest down (5 minutes,
+`GoldenImage.FailureShutdownTimeoutMin`), powers off hard if needed and reverts to `run.startSnapshot`, setting
+`run.revertedOnFailure`. The next attempt sees the flag and restarts from DriftCheck.
 
 - `Initialize-GIMaintainSteps -Config -Run -Plan [-ResumeFrom]` returns the step work resumes at ('' when fresh).
 - `Set-GIStep -Config -Run -Id [-Status] [-Message]` updates one step and mirrors it into `run.progress`.
@@ -392,318 +434,26 @@ when `-FromStep` is given. A snapshot revert task on the VM (vCenter event `Virt
   `Invoke-GIGuestAction` without `-TimeoutMin` (synchronous) stays for Manifest and Finalize.
   `Wait-GIGuestScriptAsync` is removed.
 
-### Failed-run safety snapshots
-
-`Get-GIFailedRunSnapshots -Snapshots -RunStatus -CurrentRunId -ProtectedNames` (pure) treats `pre-maint-<RunId>[-HHmmss]`
-as a leftover when its run is Failed, Rejected, RolledBack, Cancelled or its run file is missing, and it isn't the
-current run's or a protected name. `RevertTo` is the oldest leftover in the unbroken chain of leftovers that ends at
-the VM's current snapshot (`$null` when the current snapshot isn't a leftover). `Get-GIFailedRunSnapshotPlan` feeds it
-from `Get-Snapshot` and the run files. With `Snapshots.CleanupFailedRuns` (default on), Maintain's `RevertFailedRun`
-step reverts to `RevertTo` (VM must be off) and `RemoveFailedRunSnapshots` removes the leftovers oldest first after the
-new safety snapshot, with consolidation and a Horizon re-check after each. Removal is skipped while Horizon usage
-can't be read or a push is pending. When the setting is off, both steps only report. A safety snapshot is matched
-to its run by snapshot id, not name. The revert check that forces a full restart ignores Maintain's own revert.
-
----
-
-# Guest watcher (Maintain guest steps)
-
-The host hands EnableUpdates, WindowsUpdate and every `Pkg:<Action>` to a watcher process in the guest. The watcher
-runs them in order, writes one status file per step and a log, recognizes known failures and applies drop-in fix
-scripts, and asks the host for reboots. Reboot, Manifest, Finalize and PowerOff stay host-driven.
-
-## Files
-
-Host repository:
-
-```
-Pipeline/guest/Invoke-GIWatcher.ps1       # watcher entry point (Windows PowerShell 5.1)
-Pipeline/guest/GIWatcher.Core.ps1         # pure functions, dot-sourced by the watcher and by Pester
-Pipeline/guest/Invoke-GIFixRunner.ps1     # runs one fix in a child process
-Pipeline/guest/Invoke-GIWindowsUpdate.ps1 # one WU pass (unchanged contract, now started by the watcher)
-Pipeline/guest/fixes/<FixId>.ps1          # one file per fix
-Pipeline/src/Watcher.ps1                  # host: plan, launch, poll, mirror, cleanup
-Pipeline/src/WatcherLog.ps1               # host: watcher log slices for the dashboard, "watching" marker
-Pipeline/tests/GuestWatcher.Tests.ps1, Fixes.Tests.ps1, fixes/<FixId>.Tests.ps1, Watcher.Tests.ps1, WatcherLog.Tests.ps1
-```
-
-Guest, under `<W>` = `GoldenImage.GuestWorkDir` (default `C:\ProgramData\VDI\Pipeline`):
-
-```
-<W>\watcher\Invoke-GIWatcher.ps1, GIWatcher.Core.ps1, Invoke-GIFixRunner.ps1, Invoke-GIWindowsUpdate.ps1
-<W>\fixes\*.ps1
-<W>\plan.json
-<W>\watcher.json
-<W>\watcher.log
-<W>\steps\<FileId>.json              # FileId = step id with ':' replaced by '_'  (Pkg:Horizon -> Pkg_Horizon)
-<W>\steps\<FileId>.<attempt>.out.txt # child process stdout+stderr for that attempt
-<W>\steps\<FileId>.<attempt>.result.json  # -ResultFile of VDI-GoldenImage.ps1 / WU result for that attempt
-<W>\fixes-run\<FileId>.<attempt>.context.json / .result.json   # fix runner I/O
-```
-
-All guest JSON is UTF-8. Timestamps: ISO 8601 with offset (`(Get-Date).ToString('o')`), guest clock.
-
-## Atomic writes and reads
-
-Writer (`Write-GIWatcherJson -Path -InputObject`, guest core): serialize (`ConvertTo-Json -Depth 8`), write
-`<Path>.tmp`, then `[System.IO.File]::Replace(tmp, Path, $null)` when `Path` exists, else
-`[System.IO.File]::Move(tmp, Path)`. Retry up to 10 times, 100 ms apart, on IOException (a reader has it open).
-`Move-Item -Force` is not used: on PS 5.1 it deletes the target first.
-
-Reader (`Read-GIWatcherJson -Path`, guest core; host parses the same text): missing file, empty file, or JSON that
-fails to parse returns `$null`. Never throws. The host keeps the last good value when a read returns `$null`.
-
-## plan.json (host writes, watcher reads)
-
-```json
-{
-  "schemaVersion": 1,
-  "runId": "20261124-213005",
-  "attemptId": "6f1c...",            // new GUID per Maintain attempt; same across relaunches within the attempt
-  "launchId": "a93b...",             // new GUID per launch (first launch and every relaunch)
-  "createdAt": "<o>",
-  "scriptPath": "C:\\ProgramData\\VDI\\VDI-GoldenImage.ps1",
-  "workDir": "C:\\ProgramData\\VDI\\Pipeline",
-  "installDir": "C:\\ProgramData\\VDI\\Install",
-  "logDir": "C:\\ProgramData\\VDI\\Logs",
-  "settings": { "heartbeatSec": 15, "maxStepAttempts": 4, "fixTimeoutSec": 600 },
-  "steps": [
-    { "id": "EnableUpdates", "kind": "Action", "action": "Update" },
-    { "id": "WindowsUpdate", "kind": "WindowsUpdate", "maxPasses": 5 },
-    { "id": "Pkg:Horizon",   "kind": "Action", "action": "Horizon" }
-  ]
-}
-```
-
-`steps` lists only the guest steps the host wants run this attempt, in order (host leaves out steps that are Skipped
-or already Succeeded in the run state). Step ids match `run.stages.Maintain.steps[].id` exactly.
-
-## Step status file: steps\<FileId>.json (watcher writes, host reads)
-
-```json
-{
-  "schemaVersion": 1,
-  "runId": "20261124-213005",
-  "attemptId": "6f1c...",
-  "id": "Pkg:Horizon",
-  "status": "Fixing",
-  "attempt": 2,                       // 1-based; every start of the step's work counts (retries, interruptions)
-  "attemptStartedAt": "<o>",
-  "startedAt": "<o>",                 // first attempt in this attemptId
-  "endedAt": null,
-  "heartbeat": "<o>",                 // refreshed every settings.heartbeatSec while the step is active
-  "exitCode": 1,                      // last finished attempt; null before one finishes
-  "message": "Attempt 1 failed; applying fix RegistryKeyMarkedForDeletion",
-  "originalError": "ERROR: Installation failed: This command cannot be run due to the error: Illegal operation attempted on a registry key that has been marked for deletion.",
-  "fixApplied": [
-    { "id": "RegistryKeyMarkedForDeletion", "fixAttempt": 1, "stepAttempt": 1, "at": "<o>", "outcome": "Applied", "message": "..." }
-  ],
-  "pendingFix": null,                 // { "id", "fixAttempt" } while waiting for a host reboot before the retry
-  "rebootAfter": false,               // step Succeeded and wants a reboot before the next step
-  "data": {}                          // Action: { "versions": {...}, "rebootRequired": bool }; WindowsUpdate: { "pass": 2, "passes": [ {pass,found,installed,failed,reboot} ] }
-}
-```
-
-Status enum: `Pending | Running | Fixing | RebootRequired | Succeeded | Failed`.
-`fixApplied[].outcome`: `Applied | FixFailed | TimedOut`.
-
-## watcher.json (watcher writes, host reads)
-
-```json
-{ "schemaVersion": 1, "pid": 4242, "launchId": "a93b...", "attemptId": "6f1c...", "startedAt": "<o>",
-  "heartbeat": "<o>", "currentStep": "Pkg:Horizon",
-  "state": "Running", "exitReason": null, "endedAt": null }
-```
-
-`state`: `Running | Exited | RebootRequested`. `exitReason` when not Running: `AllDone | StepFailed | RebootRequested | PlanError | Crashed`.
-
-## watcher.log
-
-Append-only, never truncated by the watcher, UTF-8 without BOM (`[System.IO.File]::AppendAllText` with
-`New-Object System.Text.UTF8Encoding $false`). One line per entry, `\r\n` terminated, tab-separated:
-
-```
-<o timestamp>\t<LEVEL>\t<stepId or ->\t<message>
-```
-
-`LEVEL`: `INFO | WARN | ERROR | OUT` (`OUT` = a line of the step's child process output). Tabs and newlines inside a
-message are replaced with a space. Watcher-level lines use `-` as step id.
-
-## Watcher behavior (Invoke-GIWatcher.ps1 -WorkDir <W>)
-
-1. Read plan.json. Invalid or missing: write watcher.json `state=Exited, exitReason=PlanError`, log, exit 2.
-2. Write watcher.json (`Running`, own pid, launchId). Load the fix catalog from `<W>\fixes`.
-3. For each plan step, in order, read its status file and decide (`Get-GIStepStartDecision`):
-   - file `runId` = plan `runId` and status `Succeeded` -> skip (log "already succeeded").
-     If it also has `rebootAfter = true` and it was the last step to run before this launch, nothing more: the
-     host already rebooted (a launch always follows the requested reboot).
-   - file `attemptId` != plan `attemptId` (or no file) -> reset: new file, `attempt = 0`, `fixApplied = []`.
-   - same attemptId, status `Running` or `Fixing` -> interrupted (watcher died or the guest rebooted). Log a WARN,
-     continue the step as a new attempt.
-   - same attemptId, status `RebootRequired` -> the reboot happened; if `pendingFix` is set, run that fix's
-     post-reboot part (`Invoke-GIFix` with `Context.Phase = 'AfterReboot'`), then retry. WindowsUpdate continues at `data.pass + 1`.
-   - same attemptId, status `Failed` -> stop: watcher.json `Exited/StepFailed`, exit 1 (host decides).
-4. Before each attempt: if `attempt + 1 > settings.maxStepAttempts`, the step is `Failed` with
-   message `Gave up after <n> attempts: <originalError>`. Otherwise `attempt++`, `status = Running`,
-   `attemptStartedAt = now`.
-5. Run the attempt in a fresh child `powershell.exe -NoProfile -ExecutionPolicy Bypass` with stdout and stderr
-   redirected to `<FileId>.<attempt>.out.txt`:
-   - `Action`: `& <scriptPath> -Action <action> -Unattended -ResultFile <FileId>.<attempt>.result.json`
-   - `WindowsUpdate`: `Invoke-GIWindowsUpdate.ps1 -ResultFile <FileId>.<attempt>.result.json` (one pass)
-   While it runs, every `heartbeatSec`: refresh heartbeat in the step file and watcher.json, and copy new lines of the
-   out file to watcher.log as `OUT` lines.
-6. Evaluate (`Get-GIAttemptOutcome`):
-   - Action success = exit code 0 and result `success` true (missing result file = failure). On success:
-     `Succeeded`, `exitCode = 0`, `data.versions`, message `Installed version <v>` (or `Done`). If the result has
-     `rebootRequired: true`: `rebootAfter = true`, watcher.json `RebootRequested`, exit 0 without starting the next step.
-   - WindowsUpdate: result `error` set = failure. Else if `rebootRequired`: append pass to `data.passes`,
-     `data.pass = n`, status `RebootRequired`, watcher.json `RebootRequested`, exit 0. Else if `found = 0` or
-     `pass >= maxPasses`: `Succeeded` (message as today, with "Updates still pending after N passes." when found > 0).
-     Else run the next pass in the same launch.
-7. On failure, the error text is built from (`Get-GIStepErrorText`): `Errors` = result-file `errors` joined with
-   `; ` (or WU `error`); `Output` = last 200 lines of the out file; `Log` = last 200 lines of the newest
-   `*.log` in `logDir` modified since `attemptStartedAt`. `originalError` is set once, from the first failed
-   attempt (`Errors`, falling back to the last non-empty `Output` line, then `exit code <n>`).
-8. Fix selection (`Select-GIFix`, next section). No match, or the matched fix's attempts are used up for this step:
-   `Failed`, message `In-guest action '<action>' exited <code>: <originalError>` (same wording as today), watcher
-   exits 1 with `StepFailed`. Match: `status = Fixing`, run the fix (below), record `fixApplied`, then:
-   - fix wants a reboot before the retry (`fixAttempt >= RebootFromAttempt`, RebootFromAttempt > 0): `pendingFix`
-     set, `status = RebootRequired`, watcher.json `RebootRequested`, exit 0.
-   - else retry at step 4.
-   - fix outcome `FixFailed`/`TimedOut`: the step still retries (the attempt cap bounds this); the outcome is logged.
-9. All plan steps Succeeded: watcher.json `Exited/AllDone`, exit 0.
-
-The watcher catches everything at top level: unexpected error -> current step stays as is, watcher.json
-`Exited/Crashed`, ERROR log line, exit 3.
-
-## Fix scripts: Pipeline/guest/fixes/<FixId>.ps1
-
-```powershell
-$GIFix = @{
-    Id                = 'RegistryKeyMarkedForDeletion'   # = file base name; ^[A-Za-z][A-Za-z0-9]+$
-    Description       = 'One line, shown in the log and dashboard'
-    Priority          = 100                               # lower runs first; ties by file name (ordinal)
-    Actions           = @('*')                            # action names (Horizon, VmTools, Update ...), 'WindowsUpdate', or '*'
-    MaxAttempts       = 2                                 # per step, per Maintain attempt; 1..5
-    RebootFromAttempt = 2                                 # 0 = never; n = from the n-th time this fix is applied, reboot before the retry
-    Match = @{
-        ExitCodes = @(1)                                  # empty/absent = any non-zero
-        Patterns  = @('registry key that has been marked for deletion')   # regex, case-insensitive; at least one required
-        Sources   = @('Errors', 'Output', 'Log')          # where Patterns are searched; default all three
-    }
-}
-
-function Invoke-GIFix {
-    param([Parameter(Mandatory)] $Context)
-    # ... remediation ...
-    return @{ Ok = $true; Message = 'what was done' }
-}
-```
-
-- Metadata is read without running the file: `Read-GIFixCatalog -Path <dir>` parses each file with
-  `[System.Management.Automation.Language.Parser]::ParseFile`, finds the top-level assignment to `$GIFix`, and
-  evaluates it with `SafeGetValue()` (throws on anything but literals, arrays and hashtables). It validates the keys
-  above (`Test-GIFixMetadata` returns error strings). Invalid files are returned with `Valid = $false` and the
-  errors, logged as WARN and never selected. The file must also define `function Invoke-GIFix`.
-- Matching (`Select-GIFix -Catalog -Action -ExitCode -ErrorText @{ Errors; Output; Log } -Applied <fixApplied[]>`):
-  valid fixes sorted by Priority then file name; a fix matches when the action matches (`'*'` or listed;
-  `'WindowsUpdate'` for the WU step), the exit code matches (`ExitCodes` empty means any non-zero), and at least one
-  Pattern matches the text of at least one listed Source. First match wins, but a fix whose count in `Applied`
-  (`fixAttempt` count for that id) has reached `MaxAttempts` is passed over and selection continues. Returns
-  `@{ Fix; FixAttempt; RebootBeforeRetry }` or `$null`.
-- Running: the watcher writes `fixes-run\<FileId>.<attempt>.context.json` and starts a child
-  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <W>\watcher\Invoke-GIFixRunner.ps1 -FixPath <file>
-  -ContextPath <ctx> -ResultPath <res>`, waits up to `settings.fixTimeoutSec` (then kills that child only:
-  outcome `TimedOut`). The runner dot-sources the fix and calls `Invoke-GIFix -Context`; any throw = `FixFailed`.
-- `Context`: `@{ StepId; Action; Phase = 'BeforeRetry'|'AfterReboot'; ExitCode; ErrorText = @{Errors;Output;Log};
-  FixAttempt; StepAttempt; WorkDir; ScriptPath; InstallDir; LogDir; WatcherPid; ProtectedPids }`. The runner also
-  defines helpers the fix may call:
-  - `Stop-GIAllowedProcess -Name <name> | -InstallDirOnly` : stops only `msiexec` processes or processes whose
-    image path is under `InstallDir`, and never `WatcherPid`, any pid in `ProtectedPids` (the watcher, its parent
-    chain, the runner itself). Returns the stopped pids.
-  - `Wait-GIMsiIdle -TimeoutSec` : waits until the `Global\_MSIExecute` mutex is free; returns `$true`/`$false`.
-  - `Write-GIFixLog -Message` : appends a line to watcher.log under the step id.
-- Rules every fix follows (enforced by `Fixes.Tests.ps1` with an AST scan): no calls to `Stop-Process`,
-  `taskkill`, `Restart-Computer`, `Stop-Computer`, `shutdown`, `Unregister-ScheduledTask`, `Stop-ScheduledTask`,
-  `Remove-Item` on `WorkDir`/`$Context.WorkDir`; no `Invoke-Expression`/`iex`, `wmic` or `.Kill()`; no PowerShell 7-only
-  syntax (`??`, `?.`); only the `$GIFix` assignment and function definitions at top level; reboots are requested only through
-  `RebootFromAttempt`. Adding a fix = one file in `guest/fixes` plus one test in `tests/fixes`. No edit to the
-  watcher, the host or `VDI-GoldenImage.ps1`.
-
-### Shipped fix: RegistryKeyMarkedForDeletion
-
-Matches any action, exit code 1, pattern `registry key that has been marked for deletion` in Errors/Output/Log.
-`MaxAttempts = 2`, `RebootFromAttempt = 2`. Fix attempt 1 (Phase BeforeRetry): stop leftover installer processes
-from InstallDir through `Stop-GIAllowedProcess`, wait up to 60 s for `Wait-GIMsiIdle`; if still busy, stop msiexec
-and wait up to 240 s more (Ok = false when it stays busy), then the step
-retries in a fresh child process (fresh token and hive). Fix attempt 2: same cleanup, then the host reboots (unloads
-every stale hive), Phase AfterReboot logs the boot time and returns, the step retries. A third failure fails the
-step with the original error. Since the watcher runs as SYSTEM (no roaming user hive), the error should be rare;
-the fix is the safety net.
-
-## Host lifecycle (src/Watcher.ps1)
-
-Functions (pure ones marked *, testable without PowerCLI):
+### Lane functions (src/SnapshotState.ps1)
 
 | Function | Behavior |
 |---|---|
-| `New-GIWatcherPlan -Config -Run -AttemptId` * | plan object for the run's guest steps that are not Succeeded/Skipped |
-| `Get-GIWatcherStepIds -Run [-All]` * | ids of the run's guest steps; membership via `Test-GIWatcherStep -Id`, defined in src/WatcherLog.ps1 |
-| `Start-GIGuestWatcher -Config -Run -VM -Credential -AttemptId [-ResetSteps]` | copies `guest/Invoke-GIWatcher.ps1`, `GIWatcher.Core.ps1`, `Invoke-GIFixRunner.ps1`, `Invoke-GIWindowsUpdate.ps1` to `<W>\watcher\`, `guest/fixes/*.ps1` to `<W>\fixes\` (folder emptied first), writes plan.json (new launchId), with `-ResetSteps` deletes `<W>\steps\`; registers scheduled task `VDI-GI-Watcher` (SYSTEM, RunLevel Highest, priority 4, no trigger, `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <W>\watcher\Invoke-GIWatcher.ps1 -WorkDir <W>`, ExecutionTimeLimit 0) with `-Force`, starts it. Returns `@{ LaunchId; BootTime }` |
-| `Get-GIWatcherPollScript -WorkDir -LogOffset -IncludeSteps` * | the guest script text for one tick |
-| `ConvertFrom-GIWatcherPoll -Text` * | parses tick output: `@{ Now; BootTime; Watcher; PidAlive; TaskState; Steps; Log = @{ Offset; Size; Bytes } }` |
-| `Split-GIWatcherLogChunk -Bytes -Offset` * | consumes complete lines only: `@{ Lines = string[]; NextOffset }`; bytes after the last `\n` are left for the next tick |
-| `Test-GIWatcherDead -Watcher -PidAlive -Now -StaleSec` * | `$true` when heartbeat older than StaleSec (guest clock) and the pid is not alive; `$false` when Exited cleanly |
-| `Test-GIStepTimedOut -Step -Now -TimeoutMin` * | guest now - attemptStartedAt > TimeoutMin, for Running/Fixing steps |
-| `ConvertTo-GIRunStepUpdate -GuestStep` * | `@{ Status; Message; Attempt; Fixes }` per the mapping below |
-| `Sync-GIWatcherSteps -Config -Run -GuestSteps` | applies the mapping with `Set-GIStep` only when status/message changed; adds `attempt` and `fixes` to the run step |
-| `Get-GIWatcherPollInterval -Config -RunId` * | `LogPollSec` when `Get-GIRunWatchingAge` < `WatchingWindowSec`, else `IdlePollSec` |
-| `Wait-GIGuestWatcher -Config -Run -VM -Credential -AttemptId` | the poll loop below; returns when every plan step Succeeded, throws on failure |
-| `Stop-GIGuestWatcher -VM -Credential -WorkDir -Pid` | stop task, stop the watcher pid's process tree, stop msiexec and InstallDir processes |
-| `Remove-GIGuestWatcher -Config -Run -VM -Credential` | CleanupGuest: copy log, unregister task, delete `<W>` (guarded) |
+| `New-GISealedSnapshotName -Image [-Existing] [-FixForwardOf] [-Kind Sealed\|Drift] [-At]` | `<image>_<yyyy-MM>_sealed`, `-2`.. on collision, `<parent>.N` for fix forward, `<image>_<yyyy-MM-dd>_drift` |
+| `Format-GISnapshotDescription -RunId [-Kbs] [-Manifest] [-Note]` | `Run <id>. KBs: <list or none>. Manifest: <json>`, max 4000 chars |
+| `Get-GIVmDrift -VM` | `{ Drift, Snapshot, Events, Error }` |
+| `Invoke-GIMaintainFailureRecovery -Config -Run -VM` | Lane 2; never throws, returns a message |
+| `Invoke-GITestPoolRevert -Config -Run` | Lane 3; pushes the test pool to `prod` with FORCE_LOGOFF and waits |
+| `Resolve-GITestFailedRun`, `Initialize-GIFollowUpRun -Config -Run -FromRunId -Action FixForward\|Redo` | Lane 3 follow-ups |
+| `Invoke-GIRollbackProduction -Config [-SnapshotName] [-StartTime] [-ForceLogoff] [-RunId]` | Lane 4; all production pools to `rollback`, cancels pending pushes first, tags the old prod (state + `[ROLLED BACK yyyy-MM-dd]` description prefix), marks its run RolledBack |
+| `Test-GIInTimeWindow`, `Get-GICleanupGate -Config [-Force] [-At]` | Lane 5 gate: `cleanupDue`, inside `Snapshots.CleanupWindow`, no pool pushing or provisioning |
+| `Invoke-GISnapshotCleanup -Config [-Force]` | Lane 5; runs the lifecycle, re-checks consolidation, records `retention` on the prod run, emails on trouble |
 
-Guest scripts sent by the host are built from validated values only (paths from config, step ids matching
-`^[A-Za-z]+(:[A-Za-z]+)?$`), single quotes doubled.
-
-Status mapping (guest -> run step):
-
-| Guest | Run step status | Message |
-|---|---|---|
-| Pending | Pending | '' |
-| Running | Running | `Attempt <n>: <message>` (n > 1) or `<message>` |
-| Fixing | Running | `Attempt <n>: applying fix <id>` |
-| RebootRequired | Running | `Reboot requested (<fix id> / Windows Update pass <n> / installer)` |
-| Succeeded | Succeeded | message (+ `; fixed by <ids>` when fixApplied is non-empty) |
-| Failed | Failed | message |
-
-Poll loop (`Wait-GIGuestWatcher`):
-
-- Tick interval from `Get-GIWatcherPollInterval` (re-evaluated every tick). One `Invoke-VMScript` per tick: returns
-  guest now, last boot time, watcher.json, whether its pid is alive, task state, and up to 64 KB of watcher.log
-  from the stored offset (base64). Every `StatusPollSec` (and on the first tick, and whenever watcher.json changed
-  state) the same call also returns every steps\*.json.
-- Log: `Split-GIWatcherLogChunk`; lines appended to host `logs/<RunId>.watcher.log` unchanged; offset stored in
-  `run.stages.Maintain.data.watcher = @{ logOffset; launchId; attemptId; bootTime; relaunches }`, saved each tick.
-  Guest file size < offset (revert, new file): offset resets to 0.
-- Guest call fails: tolerated (Tools restarting during VmTools); 10 consecutive failures throw
-  `Lost contact with the guest watcher`.
-- Mirror steps with `Sync-GIWatcherSteps`. Any guest step `Failed`: throw its message (Maintain fails, the step is
-  already Failed in the run).
-- watcher.json `RebootRequested`: `Restart-GIGuest`, then `Start-GIGuestWatcher` (same attemptId). Not counted
-  against `MaxRelaunches` (each step's attempt cap bounds these).
-- Boot time changed without a host reboot, or `Test-GIWatcherDead`, or watcher.json `Exited/Crashed`: relaunch,
-  counted; more than `MaxRelaunches` throws `Guest watcher died <n> times`. Stale heartbeat with a live pid: WARN
-  in the run log once per step attempt; the timeout handles a real hang.
-- Timeout: `Test-GIStepTimedOut` with `GoldenImage.ActionTimeoutMin` (per attempt; WindowsUpdate uses
-  `GoldenImage.WindowsUpdate.PassTimeoutMin`, default 120): `Stop-GIGuestWatcher`, step Failed
-  `Timed out after <n> min (attempt <k>); installer processes were stopped. See the install logs in <logDir>.`, throw.
-- Done when every plan step is Succeeded in the guest and watcher.json is `Exited/AllDone`. A step with
-  `rebootAfter` that is the last plan step: the host reboots anyway before returning.
-
-Maintain wiring (src/Stages.ps1):
+`Get-GISnapshotPruneCandidates -Snapshots [-Keep <id/name -> reason>] [-PendingIds] [-PendingNames] [-ProtectAncestors] [-ManagedPatterns]`
+keeps the root, unmanaged names, anything in `-Keep`, pending pushes and (ProtectAncestors) their parents; every other managed
+snapshot is `Remove`. `Get-GISnapshotKeepMap -State -InUseNames [-Run]` builds `-Keep` from pool usage, the roles and the run.
 
 - `StartWatcher` (not resumable): new attemptId per Maintain attempt (stored in `data.watcher.attemptId`);
-  `-ResetSteps` when Maintain starts fresh or restarts from SafetySnapshot; then `Start-GIGuestWatcher`. Skipped with
+  `-ResetSteps` when Maintain starts fresh or restarts from DriftCheck; then `Start-GIGuestWatcher`. Skipped with
   "No guest steps" when the plan is empty.
 - The EnableUpdates / WindowsUpdate / Pkg:* blocks become one `Wait-GIGuestWatcher` call. `ctx.data.windowsUpdate`
   comes from the WU step's `data.passes`; `ctx.data.actions` as before.
@@ -738,7 +488,7 @@ All under `/api`, JSON. Errors: `{ "error": "text", "errorId": "8 hex chars" }` 
 
 | Method and path | Role | Result |
 |---|---|---|
-| `GET /images` | any | `{ images: [ { id, name, description, os, paused, vm, testPool, productionPools, packages, autoPromote, schedule, maintenanceWindow, lastRun, activeRun, lastKnownGood } ] }`. No live calls. |
+| `GET /images` | any | `{ images: [ { id, name, description, os, paused, vm, testPool, productionPools, packages, autoPromote, schedule, maintenanceWindow, lastRun, activeRun, lastKnownGood, rollbackSnapshot, testingSnapshot, rolledBack, cleanupDue } ] }`. No live calls. |
 | `GET /images/{id}/live` | any | `{ checkedAt, vm: { name, power, snapshots: [ { name, created, isCurrent } ], latestSnapshot, outsideRetention: [ { name, reason } ] or null } or null, pools: [ { pool, snapshot, pending, state, matchesLatest } ], lastKnownGood, errors: [ "vCenter did not answer within 15 seconds" ] }` |
 | `GET /images/{id}/runs?status=&page=` | any | `{ runs, page, pageSize, total }`, newest first, 20 per page |
 | `GET /images/{id}/runs/{runId}` | any | `{ run, imageId, steps: [ { id, label, status, startedAt, endedAt, message, logLines, fixApplied } ], approval: { decision, by, at, validation, poolsToUpdate, nextWindow }, logBundleUrl }` |
@@ -758,11 +508,14 @@ All under `/api`, JSON. Errors: `{ "error": "text", "errorId": "8 hex chars" }` 
 | `DELETE /images/{id}` | Admin | removes the image from the config only; 409 while a run is active |
 | `POST /images/{id}/runs` | Admin | 202; 409 when paused or a run is active |
 | `POST /images/{id}/runs/{runId}/retry` | Admin | retry from the failed stage (optional `step`); 409 unless the run is Failed |
+| `POST /images/{id}/runs/{runId}/fixforward` | Admin | `{ forceReinstall? }`; queues a run with `fixForwardFrom`; 409 unless the run is TestFailed and not followed up |
+| `POST /images/{id}/runs/{runId}/redo` | Admin | queues a run with `redoFrom` (the snapshot is abandoned when it starts); same 409 rules |
 | `POST /images/{id}/runs/{runId}/approve` | Approver, Admin | optional `startTime`, `comment`; 409 "Already approved by X at HH:mm" |
 | `POST /images/{id}/runs/{runId}/reject` | Approver, Admin | `comment` required |
 | `POST /images/{id}/vm/power` | Admin | `{ action: "on" or "off" }`; 409 while a run is active |
 | `POST /images/{id}/vm/revert` | Admin | `{ snapshot }`; 409 while a run is active |
-| `POST /images/{id}/pools/{pool}/rollback` | Admin | `{ snapshot?, logoffPolicy, startTime?, runId? }`; marks the run RolledBack |
+| `POST /images/{id}/pools/{pool}/rollback` | Admin | `{ snapshot?, logoffPolicy, startTime?, runId? }`; one pool; default snapshot is the rollback role (N-1); marks the run RolledBack |
+| `POST /images/{id}/rollback` | Admin | `{ snapshot?, logoffPolicy, startTime? }`; lane 4 for every production pool; 409 when no rollback snapshot is recorded and none is named |
 
 Audit entries (each has time, user, role, image, action, details, result): `image.create`, `image.update`, `image.pause`, `image.resume`, `image.delete`, `image.migrate`, `vm.power`, `vm.revert`, `pool.rollback`, `settings.update` (section and changed keys, never values of secrets), `run.start`, `run.retry`, `approval.approve`, `approval.reject`, `connection.test`, `schedule.task` (target = the task name, details = outcome code and message), `auth.denied`, `api.error`, and the sign-in entries `auth.signin` and `auth.signin.failed` (see Sign-in above).
 

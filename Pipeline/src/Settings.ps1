@@ -64,6 +64,8 @@ $script:GISettingsSchema = [ordered]@{
             @{ Key = 'CopyScript'; Label = 'Copy script into guest before each run'; Type = 'bool'; Default = $true }
             @{ Key = 'FinalizeAction'; Label = 'Finalize action'; Type = 'enum'; Values = @('Finalize', 'FinalizeFast'); Required = $true }
             @{ Key = 'PowerOffTimeoutMin'; Label = 'Power-off timeout (min)'; Type = 'int'; Min = 5; Max = 600; Required = $true }
+            @{ Key = 'RevertOnFailure'; Label = 'Revert when Maintain fails'; Type = 'bool'; Default = $true
+               Help = 'After a failure before the snapshot: collect guest logs, power off and revert to the start snapshot. Off leaves the VM as it is for inspection, and a retry resumes at the failed step.' }
         )
     }
     Packages = @{
@@ -142,20 +144,18 @@ $script:GISettingsSchema = [ordered]@{
     }
     Snapshots = @{
         Title = 'Snapshots'; ConfigPath = 'Snapshots'; Test = $null; ReadOnly = $false
-        Description = 'Snapshot naming and retention on the golden image VM. Retention runs after a production push passes its checks.'
+        Description = 'Snapshot lifecycle on the golden image VM. Pools decide which snapshots live: the root, anything a pool uses, production, its rollback point (N-1), one in testing and anything tagged rolled back. The off-hours cleanup after a production push removes the rest.'
         Fields = @(
-            @{ Key = 'NamePrefix'; Label = 'Snapshot name prefix'; Type = 'string'; Default = 'Baseline'; Pattern = '^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$'
-               Help = "New snapshots are named '<prefix> yy.MM.dd.HHmm', e.g. 'Baseline 26.11.24.0131'. Existing snapshots with this prefix are managed by retention." }
-            @{ Key = 'Mode'; Label = 'Retention mode'; Type = 'enum'; Values = @('Chain', 'Tree'); Default = 'Chain'
-               Help = 'Chain keeps Master > previous Baseline > production Baseline and removes older Baselines under them. Tree never removes a parent of an in-use snapshot, so a straight chain keeps growing.' }
-            @{ Key = 'Keep'; Label = 'Baselines to keep'; Type = 'int'; Min = 1; Max = 50; Required = $true
-               Help = '2 keeps production plus the previous one for rollback. The root (Master) snapshot is never removed and does not count.' }
+            @{ Key = 'CleanupWindow.Start'; Label = 'Cleanup window start'; Type = 'string'; Default = '01:00'; Pattern = '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+               Help = 'HH:mm, server time. Cleanup only runs inside the window, after every pool finished its push: a merge during a push slows both and can fail the push.' }
+            @{ Key = 'CleanupWindow.End'; Label = 'Cleanup window end'; Type = 'string'; Default = '05:00'; Pattern = '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+               Help = 'HH:mm. A window can cross midnight, e.g. 22:00 to 04:00.' }
+            @{ Key = 'NamePrefix'; Label = 'Legacy snapshot name prefix'; Type = 'string'; Default = 'Baseline'; Pattern = '^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$'
+               Help = "Earlier versions named snapshots '<prefix> yy.MM.dd.HHmm'. Those are managed by cleanup too. New snapshots are named '<VM>_<yyyy-MM>_sealed'." }
             @{ Key = 'MaxChainDepth'; Label = 'Maximum chain depth'; Type = 'int'; Min = 2; Max = 31; Required = $true }
             @{ Key = 'Prune'; Label = 'Delete old snapshots'; Type = 'bool'; Warning = 'When off, retention only reports what it would delete. When on, old snapshots are removed and disks consolidated.' }
-            @{ Key = 'CleanupFailedRuns'; Label = 'Clean up after failed runs'; Type = 'bool'; Default = $true
-               Help = "At the start of Maintain: if the golden VM still sits on a failed run's pre-maint snapshot, revert to it first, then remove pre-maint snapshots of failed, rejected or rolled-back runs. When off, Maintain only reports what it would do." }
             @{ Key = 'ProtectAncestors'; Label = 'Protect ancestors of pending pushes'; Type = 'bool'; Confirm = $true
-               Help = 'Chain mode: keeps every parent of a snapshot a push is still pending for. Tree mode: keeps every parent of any in-use snapshot.'
+               Help = 'Keeps every parent of a snapshot a push is still pending for.'
                Warning = 'Turning this off can delete a parent snapshot that a pending push depends on.' }
             @{ Key = 'ConsolidateTimeoutMin'; Label = 'Disk consolidation timeout (min)'; Type = 'int'; Min = 5; Max = 600; Default = 60 }
             @{ Key = 'MinFreeSpacePercent'; Label = 'Warn below datastore free space (%)'; Type = 'int'; Min = 1; Max = 90; Default = 15

@@ -426,7 +426,7 @@ function Get-GIAttemptOutcome {
     if ($err) { $out.Message = "Windows Update pass $Pass error: $err"; return $out }
     $found = [int](& $prop $Result 'found')
     $reboot = [bool](& $prop $Result 'rebootRequired')
-    $out.PassEntry = @{ pass = $Pass; found = $found; installed = [int](& $prop $Result 'installed'); failed = [int](& $prop $Result 'failed'); reboot = $reboot }
+    $out.PassEntry = @{ pass = $Pass; found = $found; installed = [int](& $prop $Result 'installed'); failed = [int](& $prop $Result 'failed'); reboot = $reboot; kbs = @(@(& $prop $Result 'kbs') | Where-Object { $_ }) }
     $out.Data = @{ pass = $Pass }
     if ($reboot) {
         $out.Status = 'RebootRequired'
