@@ -501,7 +501,10 @@ function Invoke-GIStageMaintain {
         Copy-VMGuestFile -Source $local -Destination "$dir\" -VM $ctx.vm -LocalToGuest -GuestCredential $cred -Force -ErrorAction Stop
         # Environment values come from the Settings page (Guest script), never from files in the repo. The script
         # reads its overrides from '<script>.config' next to it, so write that file in the guest.
-        $lines = @(Get-GIGuestScriptConfigLines -Config $Config)
+        # Flatten to plain strings: a nested array would join as the text 'System.String[]'
+        $lines = @(Get-GIGuestScriptConfigLines -Config $Config | ForEach-Object { $_ } | ForEach-Object { [string]$_ })
+        $badLines = @($lines | Where-Object { $_ -notmatch '^\w+\s*=' })
+        if ($badLines.Count) { throw "Guest script settings produced lines the script can't read: $($badLines -join ' | ')" }
         $cfgPath = ($gi.ScriptPathInGuest -replace '\.ps1$', '.ps1.config')
         if ($lines.Count) {
             $text = ($lines -join "`r`n").Replace("'", "''")
@@ -763,7 +766,7 @@ function Wait-GIPoolMachinesSettled {
             $rounds++
             $desc = ($expired | ForEach-Object { "$($_.name) ($($_.state))" }) -join ', '
             if ($Run) { Write-GILog -Config $Config -RunId $Run.runId -Level Warn -Message "Deleting stuck machine(s) in '$PoolName' so Horizon recreates them (round $rounds of $maxRounds): $desc" }
-            if ($Actions) { $Actions.Add("Deleted stuck machine(s) for recreation, round ${rounds}: $desc") }
+            if ($null -ne $Actions) { $Actions.Add("Deleted stuck machine(s) for recreation, round ${rounds}: $desc") }
             Remove-GIHorizonMachines -MachineId $ids
             $stuckSince.Clear()
             $deadline = (Get-Date).AddMinutes($TimeoutMinutes)   # recreated clones get a full timeout
@@ -861,12 +864,12 @@ foreach(`$mg in `$av.managers){
             if (-not $r) { $checks.Add((New-GICheck 'Guest' 'Probe' $m.name $false $probeError)); continue }
             try {
                 foreach ($s in $services) {
-                    $st = [string]$r.services.$s
+                    $sp = if ($r.PSObject.Properties["services"] -and $r.services) { $r.services.PSObject.Properties[$s] }; $st = if ($sp) { [string]$sp.Value } else { "Missing" }
                     $checks.Add((New-GICheck 'Guest' "Service:$s" $m.name ($st -eq 'Running') $st))
                 }
                 foreach ($k in $Manifest.Keys) {
                     if (-not $script:GIAgentDisplayNames.Contains($k) -or -not $Manifest[$k]) { continue }
-                    $actual = [string]$r.versions.$k
+                    $vp = if ($r.PSObject.Properties["versions"] -and $r.versions) { $r.versions.PSObject.Properties[$k] }; $actual = if ($vp) { [string]$vp.Value } else { "" }
                     $checks.Add((New-GICheck 'Guest' "Version:$k" $m.name ($actual -eq [string]$Manifest[$k]) "expected $($Manifest[$k]), found $actual"))
                 }
                 if ($avUserMode -and -not $r.PSObject.Properties['av']) {

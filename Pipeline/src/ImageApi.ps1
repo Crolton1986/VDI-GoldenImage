@@ -551,7 +551,7 @@ function Start-GIApiRun {
     catch { return (New-GIApiError 409 $_.Exception.Message) }
     $notice = 'queued'
     if (Get-GIOpt $Req 'StartRunner') { $notice = & (Get-GIOpt $Req 'StartRunner') $img.Config }
-    Write-GIApiAudit -Req $Req -Action 'run.start' -Target $img.Id -Detail @{ image = $img.Id; request = $r.id; startSnapshot = $startSnap; skipSafetySnapshot = [bool]$p.SkipSafetySnapshot; forceReinstall = [bool]$p.ForceReinstall } -ImageConfig $img.Config
+    Write-GIApiAudit -Req $Req -Action 'run.start' -Target $img.Id -Detail @{ image = $img.Id; request = $r.id; startSnapshot = $startSnap; skipSafetySnapshot = $p.ContainsKey("SkipSafetySnapshot"); forceReinstall = $p.ContainsKey("ForceReinstall") } -ImageConfig $img.Config
     @{ Code = 202; Body = [ordered]@{ requestId = $r.id; notice = $notice } }
 }
 
