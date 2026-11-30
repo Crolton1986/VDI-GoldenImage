@@ -219,6 +219,13 @@ function Assert-GIRunRequest {
             if ($known -cnotcontains $step) { throw "Run $runId has no Maintain step '$step'." }
         }
     }
+    $startSnap = [string](& $get 'startSnapshot')
+    if ($startSnap) {
+        if ($action -ne 'All') { throw 'A start snapshot can only be given when starting a new run.' }
+        if ($startSnap -notmatch '^[\w .:()+-]{1,80}$') { throw "Invalid start snapshot name '$startSnap'." }
+    }
+    if ([bool](& $get 'skipSafetySnapshot') -and $action -ne 'All') { throw 'Skipping the safety snapshot can only be set when starting a new run.' }
+    if ([bool](& $get 'forceReinstall') -and $action -notin 'All', 'FromStage', 'Stage') { throw 'Force reinstall only applies to runs.' }
     if ($action -eq 'Rollback') {
         $pool = [string](& $get 'pool')
         if ((Get-GIConfigPoolNames -Config $Config) -notcontains $pool) { throw "Pool '$pool' is not configured." }
@@ -238,6 +245,9 @@ function New-GIRunRequest {
         [string] $Pool,
         [string] $SnapshotName,
         [switch] $ForceLogoff,
+        [string] $StartSnapshot,
+        [switch] $SkipSafetySnapshot,
+        [switch] $ForceReinstall,
         [Parameter(Mandatory)] [string] $RequestedBy
     )
     $req = [ordered]@{
@@ -248,6 +258,9 @@ function New-GIRunRequest {
         pool = if ($Pool) { $Pool } else { $null }
         snapshotName = if ($SnapshotName) { $SnapshotName.Trim() } else { $null }
         forceLogoff = [bool]$ForceLogoff
+        startSnapshot = if ($StartSnapshot) { $StartSnapshot.Trim() } else { $null }
+        skipSafetySnapshot = [bool]$SkipSafetySnapshot
+        forceReinstall = [bool]$ForceReinstall
         requestedBy = $RequestedBy; requestedAt = (Get-Date).ToString('o')
     }
     Assert-GIRunRequest -Config $Config -Request $req

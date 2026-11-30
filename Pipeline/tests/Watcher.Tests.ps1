@@ -282,6 +282,15 @@ Describe 'Test-GIStepTimedOut' {
 }
 
 Describe 'New-GIWatcherPlan' {
+    It 'marks package steps force only when the run has the force reinstall option' {
+        $run = New-WRun $cfg
+        @((New-GIWatcherPlan -Config $cfg -Run $run -AttemptId 'a').steps | Where-Object { $_.PSObject.Properties['force'] }) | Should -BeNullOrEmpty
+        Set-GIRunOptions -Config $cfg -Run $run -ForceReinstall
+        $p = New-GIWatcherPlan -Config $cfg -Run $run -AttemptId 'a'
+        ($p.steps | Where-Object id -eq 'Pkg:VmTools').force | Should -BeTrue
+        ($p.steps | Where-Object id -eq 'EnableUpdates').PSObject.Properties['force'] | Should -BeNullOrEmpty
+    }
+
     It 'lists the guest steps in order with ids matching the run and the config values' {
         $run = New-WRun $cfg
         $p = New-GIWatcherPlan -Config $cfg -Run $run -AttemptId 'att-1' -LaunchId 'l-1'

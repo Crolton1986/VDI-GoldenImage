@@ -52,6 +52,9 @@
    Runs without any interactive prompt (for automation). Download prompts are answered from $VAR.UnattendedDownload,
    "Continue the installation?" prompts are answered Yes, Horizon Recording registration (needs a password) is skipped with a warning.
    Requires -Action (exit code 2 otherwise). Exit code: 0 = success, 1 = at least one error was reported.
+.PARAMETER Force
+   Reinstall a package even when the installed version is already current (repairs a broken install or its settings).
+   Applies to the installer actions (Horizon, DEM, AppVolumes, FSLogix, MsTeams, OneDrive, ...).
 .PARAMETER ResultFile
    Path of a JSON result file written at the end of the script: action, success, errors, finishedAt and versions (installed version of each SW from $SwSet).
    When specified, the script ends with exit code 0 (success) or 1 (errors).
@@ -92,7 +95,10 @@ param (
     [Parameter(Mandatory=$false)]
         [switch] $Unattended,
     [Parameter(Mandatory=$false)]
-        [string] $ResultFile
+        [string] $ResultFile,
+    # Reinstall the package even when the installed version is already current (repairs a broken install/config)
+    [Parameter(Mandatory=$false)]
+        [switch] $Force
 )
 
 # Errors reported via 'MsgFce -Output error' (used for exit code and result file)
@@ -495,10 +501,10 @@ Function SetService{
                 switch ($targetAction){
                     "Start"{
                         MsgFce "Service '$($svc.Name)' => Starting"
-                        $service | Start-Service -ErrorAction Stop
+                        $service | Start-Service -WarningAction SilentlyContinue -ErrorAction Stop
                     } "Stop" {
                         MsgFce "Service '$($svc.Name)' => Stopping"
-                        $service | Stop-Service -Force -ErrorAction Stop
+                        $service | Stop-Service -Force -WarningAction SilentlyContinue -ErrorAction Stop
                     } "None" {
                         # No action required (skip)
                     } default {
@@ -774,8 +780,11 @@ function Invoke-VdiSoftwareInstall{
         # Check current installation
         $swInstalled = Get-SwRegDetail -DisplayName "*$($SwSettings.Name)*"
         # Version comparison and installation
-        if(!$swInstalled -or ($swInstalled.SystemVersion -lt $sourceVersion)){
-            if($InstallType -ne "teams"){
+        $forceReinstall = [bool]$script:Force -and [bool]$swInstalled -and -not ($swInstalled.SystemVersion -lt $sourceVersion)
+        if(!$swInstalled -or ($swInstalled.SystemVersion -lt $sourceVersion) -or $forceReinstall){
+            if($forceReinstall){
+                MsgFce "INFO: -Force: reinstalling '$($SwSettings.Name)' (installed version: $($swInstalled.SystemVersion), source version: $($sourceVersion))"
+            } elseif($InstallType -ne "teams"){
                 MsgFce "INFO: A newer version of '$($SwSettings.Name)' was found in the installation source path ('$($script:InstallSrcDir)')"
                 $currentVersion = if($swInstalled){ $swInstalled.SystemVersion } else{ "Not installed" }
                 MsgFce "Current version: $($currentVersion)"
@@ -799,6 +808,11 @@ function Invoke-VdiSoftwareInstall{
                 # Restart Manager off so the installer doesn't stop on running agent services (wsnm, hzMonService, VMBlastS, ...).
                 $msiUi = if($script:Unattended){ "/qn" } else{ "/qb" }
                 $msiCommon = "MSIRESTARTMANAGERCONTROL=Disable"
+                # Same-version reinstall: a plain /i on an installed product only opens maintenance mode, so ask for a full reinstall
+                if($forceReinstall){
+                    $msiCommon = "$msiCommon REINSTALL=ALL REINSTALLMODE=vomus"
+                    if($InstallType -eq "fslogix"){ $ExtraArgs = "$ExtraArgs /repair".Trim() }
+                }
                 if($swSrcFile.Extension -eq ".msi"){
                     $startArgs.FilePath = "msiexec.exe"
                     $startArgs.ArgumentList = "/i ""$($swSrcFile.FullName)"" $msiUi /l* ""$logFile"" $msiCommon $ExtraArgs"
@@ -1036,16 +1050,22 @@ $CfgFile2Import = Join-Path $VAR.ScriptPath  $CfgFile2Import
 if(Test-Path $CfgFile2Import -PathType Leaf){
     $cfgInfo += MsgFce "INFO: Configuration file '$($CfgFile2Import)' used to redefine `$VAR values" -Output return -LinesAfter 1
     $lineNum = 0
+    $cfgProblems = @()
     Get-Content $CfgFile2Import | ForEach-Object {
         $lineNum++
         $line = $_.Trim()
         $lineNumF = "{0:D3}" -f $lineNum
         if($line -eq "" -or $line.StartsWith("#")){ return } # Skip empty and comments
         $key, $val = $line.Split("=", 2).Trim()
-        if($key -notin $VAR.Keys){
-            $cfgInfo += MsgFce "Line {0:D3}: Unknown variable '$key'" -f $lineNum -Output return
+        # A BOM / zero-width character at the start of a line is not part of the name; match names case-insensitively
+        $key = ([string]$key).Trim([char]0xFEFF, [char]0x200B, ' ', "`t")
+        $knownKey = @($VAR.Keys | Where-Object { $_ -ieq $key }) | Select-Object -First 1
+        if(-not $knownKey){
+            $cfgInfo += MsgFce "Line $($lineNumF): Unknown variable '$($key)'" -Output return
+            $cfgProblems += "Line $($lineNumF): Unknown variable '$($key)'"
             return
         }
+        $key = $knownKey
         # Detect target type - enhanced to catch all array types
         $currentVal = $VAR.$key
         $targetType = if($null -eq $currentVal){ "String" } 
@@ -1078,8 +1098,11 @@ if(Test-Path $CfgFile2Import -PathType Leaf){
             $cfgInfo += MsgFce "Line $($lineNumF): Variable '$($key)' set to '$($VAR.$key)'" -Output return
         } catch{
             $cfgInfo += MsgFce "Line $($lineNumF): ERROR - Cannot set '$($key)' to '$($val)' (Expected $($targetType))" -Output return
+            $cfgProblems += "Line $($lineNumF): Cannot set '$($key)' to '$($val)' (Expected $($targetType))"
         }
     }
+    # Unattended runs never show the CfgInfo screen, so print rejected lines where the pipeline (and a person reading the log) can see them
+    foreach($cfgProblem in $cfgProblems){ MsgFce "WARN: Config file problem - $cfgProblem" -Output warn }
     # Reload environment based on redefined configuration
     $EnvCfg = InitEnvConfig -VarSet $VAR
 } else{
@@ -1163,7 +1186,11 @@ if($Action -like "Update"){
     # Start Windows OS Update GUI
     if($VAR.ManageWindowsUpdates){
         MsgFce "INFO: Starting Windows Update process..."
-        Start-Process "ms-settings:windowsupdate"
+        # The Settings app can't be started from an unattended (non-interactive) session
+        if(-not $Unattended){
+            try{ Start-Process "ms-settings:windowsupdate" -ErrorAction Stop }
+            catch{ MsgFce "WARN: Could not open the Windows Update settings page: $($_.Exception.Message)" -Output warn }
+        }
     }
 
     # Start Office Update GUI

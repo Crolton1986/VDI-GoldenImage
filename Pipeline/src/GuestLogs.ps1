@@ -13,13 +13,44 @@ function Get-GIGuestLogScript {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][datetime]$WindowStart,
-        [int]$MaxFileMB = 20
+        [int]$MaxFileMB = 20,
+        [switch]$Minimal
     )
     $p = Get-GIWatcherPaths -Config $Config
     $L = { param($s) ConvertTo-GIPsLiteral $s }
+    if ($Minimal) {
+        # Fallback when the full collection reports nothing: just the pipeline's own logs, copied with the simplest cmdlets
+        $mini = @'
+$ErrorActionPreference = 'Continue'
+$work = '{WORK}'; $logDir = '{LOGDIR}'
+$stage = Join-Path $work 'logcollect'
+$zip = Join-Path $work 'guest-logs.zip'
+try {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    foreach ($pair in @(@($work, 'watcher'), @((Join-Path $work 'steps'), 'watcher-steps'), @($logDir, 'script-logs'))) {
+        if (-not (Test-Path -LiteralPath $pair[0])) { continue }
+        $dest = Join-Path $stage $pair[1]
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        Get-ChildItem -LiteralPath $pair[0] -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.log', '.txt', '.json' -and $_.Name -notmatch '(?i)(vault|secret|credential|\.cred|\.key|\.pfx|password|\.clixml)' -and $_.Length -lt 20MB } | ForEach-Object {
+            try { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -ErrorAction Stop } catch { }
+        }
+    }
+    Set-Content -LiteralPath (Join-Path $stage '_collection-notes.txt') -Value 'Minimal collection: the full collection did not report an archive.'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+} catch { 'GILOGERR=' + $_.Exception.Message }
+if (Test-Path -LiteralPath $zip) { 'GILOGZIP=' + $zip }
+'@
+        return $mini.Replace('{WORK}', (& $L $p.WorkDir)).Replace('{LOGDIR}', (& $L $p.LogDir))
+    }
     $text = @'
 $ErrorActionPreference = 'Continue'
+$fatal = ''
 $work = '{WORK}'; $logDir = '{LOGDIR}'; $installDir = '{INSTALLDIR}'
+try {
 $start = [datetime]::Parse('{START}', [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
 $maxBytes = {MAXMB} * 1MB
 $stage = Join-Path $work 'logcollect'
@@ -101,13 +132,35 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $stage 'eventlog') -Force | Out-Null
     [System.IO.File]::WriteAllLines((Join-Path $stage 'eventlog\events.txt'), $ev.ToArray())
 } catch { $notes.Add("Event log export failed: $($_.Exception.Message)") }
-[System.IO.File]::WriteAllLines((Join-Path $stage '_collection-notes.txt'), $notes.ToArray())
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
-Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-'GILOGZIP=' + $zip
+} catch { $fatal = $_.Exception.Message }
+# Whatever happened above, zip what was gathered and always say what happened
+try {
+    if ($fatal) { $notes.Add("Collection stopped early: $fatal") }
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    [System.IO.File]::WriteAllLines((Join-Path $stage '_collection-notes.txt'), $notes.ToArray())
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+} catch { 'GILOGERR=' + $_.Exception.Message }
+if (Test-Path -LiteralPath $zip) { 'GILOGZIP=' + $zip } elseif ($fatal) { 'GILOGERR=' + $fatal }
 '@
     return $text.Replace('{WORK}', (& $L $p.WorkDir)).Replace('{LOGDIR}', (& $L $p.LogDir)).Replace('{INSTALLDIR}', (& $L $p.InstallDir)).Replace('{START}', $WindowStart.ToString('o')).Replace('{MAXMB}', [string][int]$MaxFileMB)
+}
+
+function Get-GIGuestLogZipLine {
+    # (pure) The 'GILOGZIP=<path>' line of the guest log script's output, or $null.
+    param([AllowEmptyString()][string]$Output)
+    return @(($Output -split "`r?`n") | Where-Object { $_ -like 'GILOGZIP=*' }) | Select-Object -Last 1
+}
+
+function Get-GIGuestOutputTail {
+    # (pure) Last lines of guest output on one line, capped, for a log message. Notes when there was no output at all.
+    param([AllowEmptyString()][string]$Output, [int]$Lines = 40, [int]$MaxChars = 1500)
+    $rows = @(($Output -split "`r?`n") | Where-Object { $_.Trim() })
+    if (-not $rows.Count) { return '(no output)' }
+    $t = (($rows | Select-Object -Last $Lines) -join ' | ')
+    if ($t.Length -gt $MaxChars) { $t = '...' + $t.Substring($t.Length - $MaxChars) }
+    return $t
 }
 
 function Get-GIRunGuestLogDir {
@@ -143,8 +196,16 @@ function Invoke-GIGuestLogCollection {
         try { $start = [datetime]::Parse([string]$Run.createdAt, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind) } catch { Write-Verbose 'Using the last 12 hours for the event log window' }
         $script = Get-GIGuestLogScript -Config $Config -WindowStart $start
         $out = Invoke-GIGuestScript -VM $VM -Credential $Credential -ScriptText $script
-        $line = @(([string]$out.ScriptOutput) -split "`r?`n" | Where-Object { $_ -like 'GILOGZIP=*' }) | Select-Object -Last 1
-        if (-not $line) { throw 'The guest did not report a log archive.' }
+        $line = Get-GIGuestLogZipLine -Output ([string]$out.ScriptOutput)
+        if (-not $line) {
+            # Say what the guest printed (the reason is usually right there), then try the minimal collection once
+            $tail = Get-GIGuestOutputTail -Output ([string]$out.ScriptOutput)
+            Write-GILog -Config $Config -RunId $runId -Level Warn -Message "Full guest log collection reported no archive (exit code $(if ($out.PSObject.Properties['ExitCode']) { $out.ExitCode } else { '?' })). Guest output: $tail"
+            $out = Invoke-GIGuestScript -VM $VM -Credential $Credential -ScriptText (Get-GIGuestLogScript -Config $Config -WindowStart $start -Minimal)
+            $line = Get-GIGuestLogZipLine -Output ([string]$out.ScriptOutput)
+            if (-not $line) { throw "The guest did not report a log archive. Guest output: $(Get-GIGuestOutputTail -Output ([string]$out.ScriptOutput))" }
+            $Reason = "$Reason, minimal set"
+        }
         $guestZip = $line.Substring('GILOGZIP='.Length).Trim()
         $dir = Get-GIRunGuestLogDir -Config $Config -RunId $runId
         $tmpZip = Join-Path ([System.IO.Path]::GetTempPath()) "gi-guestlogs-$([guid]::NewGuid().ToString('N')).zip"

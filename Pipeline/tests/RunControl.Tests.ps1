@@ -124,6 +124,19 @@ Describe 'New-GIRunRequest' {
         Mock -ModuleName VDI-GIPipeline Write-GIAudit {}
     }
 
+    It 'carries the start snapshot and run options in the request' {
+        New-GIRunRequest -Config $cfg -Action All -StartSnapshot 'Baseline' -SkipSafetySnapshot -ForceReinstall -RequestedBy 'a' | Out-Null
+        $j = Get-Content $reqPath -Raw | ConvertFrom-Json
+        $j.startSnapshot | Should -Be 'Baseline'
+        $j.skipSafetySnapshot | Should -BeTrue
+        $j.forceReinstall | Should -BeTrue
+    }
+
+    It 'refuses a start snapshot on anything but a new run, and bad snapshot names' {
+        { New-GIRunRequest -Config $cfg -Action FromStage -Stage TestPush -RunId $runId -StartSnapshot 'Baseline' -RequestedBy 'a' } | Should -Throw '*new run*'
+        { New-GIRunRequest -Config $cfg -Action All -StartSnapshot 'a;b' -RequestedBy 'a' } | Should -Throw '*Invalid start snapshot*'
+    }
+
     It 'All writes run-request.json and audits run.request' {
         $r = New-GIRunRequest -Config $cfg -Action All -RequestedBy 'DOM\alice'
         Test-Path $reqPath | Should -BeTrue

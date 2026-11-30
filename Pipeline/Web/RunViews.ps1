@@ -262,7 +262,15 @@ function New-GIRunPage {
     $snap = if ($snapName) { "<span class=""mono"">$(ConvertTo-GIHtml $snapName)</span>" } else { '<span class="muted">Not created yet</span>' }
     $paused = if ($run.status -eq 'AwaitingApproval') { ' (paused for approval)' } else { '' }
     $startAttr = if ($active -and $run.status -eq 'Running') { " data-start=""$(ConvertTo-GIHtml $run.createdAt)""" } else { '' }
-    $summaryHtml = "<section class=""card""><dl class=""summary""><div><dt>Guest VM</dt><dd>$(ConvertTo-GIHtml $Summary.vm)<span data-live=""power""></span></dd></div><div><dt>Started</dt><dd>$(Format-GIDate $run.createdAt)</dd></div><div><dt>Elapsed</dt><dd aria-hidden=""true""$startAttr><span data-elapsed>$(ConvertTo-GITimeSpanText $run.createdAt $elapsedEnd)</span>$paused</dd></div><div><dt>Snapshot</dt><dd>$snap</dd></div></dl></section>"
+    $startSnapName = [string](Get-GIValue (Get-GIValue $run 'startSnapshot' $null) 'name' '')
+    $runOpts = Get-GIValue $run 'options' $null
+    $optBits = @()
+    if ([bool](Get-GIValue $runOpts 'forceReinstall' $false)) { $optBits += 'force reinstall' }
+    if ([bool](Get-GIValue $runOpts 'skipSafetySnapshot' $false)) { $optBits += 'no pre-maint snapshot' }
+    $startHtml = ''
+    if ($startSnapName) { $startHtml += "<div><dt>Started from</dt><dd class=""mono"">$(ConvertTo-GIHtml $startSnapName)</dd></div>" }
+    if ($optBits) { $startHtml += "<div><dt>Run options</dt><dd>$(ConvertTo-GIHtml ($optBits -join ', '))</dd></div>" }
+    $summaryHtml = "<section class=""card""><dl class=""summary""><div><dt>Guest VM</dt><dd>$(ConvertTo-GIHtml $Summary.vm)<span data-live=""power""></span></dd></div><div><dt>Started</dt><dd>$(Format-GIDate $run.createdAt)</dd></div><div><dt>Elapsed</dt><dd aria-hidden=""true""$startAttr><span data-elapsed>$(ConvertTo-GITimeSpanText $run.createdAt $elapsedEnd)</span>$paused</dd></div><div><dt>Snapshot</dt><dd>$snap</dd></div>$startHtml</dl></section>"
     $progress = New-GIRunProgressHtml -Run $run -Steps $steps
     # Failed alert
     $alert = ''; $dialogs = $stopDlg

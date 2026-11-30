@@ -542,11 +542,16 @@ function Start-GIApiRun {
     $img = Resolve-GIApiImage $Req; if ($img.Error) { return $img.Error }
     if ($img.Config.ImagePaused) { return (New-GIApiError 409 'This image is paused. Resume it to start a run.') }
     if (Test-GIImageBusy -ImageConfig $img.Config) { return (New-GIApiError 409 'A run is already active for this image.') }
-    try { $r = New-GIRunRequest -Config $img.Config -Action All -RequestedBy $Req.User }
+    $p = @{ Config = $img.Config; Action = 'All'; RequestedBy = $Req.User }
+    $startSnap = ([string](Get-GIBodyValue $Req.Body 'startSnapshot' '')).Trim()
+    if ($startSnap) { $p.StartSnapshot = $startSnap }
+    if ([bool](Get-GIBodyValue $Req.Body 'skipSafetySnapshot' $false)) { $p.SkipSafetySnapshot = $true }
+    if ([bool](Get-GIBodyValue $Req.Body 'forceReinstall' $false)) { $p.ForceReinstall = $true }
+    try { $r = New-GIRunRequest @p }
     catch { return (New-GIApiError 409 $_.Exception.Message) }
     $notice = 'queued'
     if (Get-GIOpt $Req 'StartRunner') { $notice = & (Get-GIOpt $Req 'StartRunner') $img.Config }
-    Write-GIApiAudit -Req $Req -Action 'run.start' -Target $img.Id -Detail @{ image = $img.Id; request = $r.id } -ImageConfig $img.Config
+    Write-GIApiAudit -Req $Req -Action 'run.start' -Target $img.Id -Detail @{ image = $img.Id; request = $r.id; startSnapshot = $startSnap; skipSafetySnapshot = [bool]$p.SkipSafetySnapshot; forceReinstall = [bool]$p.ForceReinstall } -ImageConfig $img.Config
     @{ Code = 202; Body = [ordered]@{ requestId = $r.id; notice = $notice } }
 }
 
@@ -562,6 +567,7 @@ function Invoke-GIApiRetry {
     $step = [string](Get-GIBodyValue $Req.Body 'step' '')
     $p = @{ Config = $img.Config; Action = 'FromStage'; Stage = $stage; RunId = $runId; RequestedBy = $Req.User }
     if ($step) { $p.Step = $step }
+    if ([bool](Get-GIBodyValue $Req.Body 'forceReinstall' $false)) { $p.ForceReinstall = $true }
     # A request nobody is working on (no live runner) would block this one forever: replace it
     $old = Get-GIPendingRunRequest -Config $img.Config
     if ($old) {

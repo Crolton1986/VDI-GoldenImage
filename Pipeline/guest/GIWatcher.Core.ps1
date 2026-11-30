@@ -497,7 +497,10 @@ function New-GIStepArgumentList {
     if ($Step.kind -eq 'WindowsUpdate') {
         return @($base + ('"{0}"' -f (Join-Path $ScriptDir 'Invoke-GIWindowsUpdate.ps1')) + '-ResultFile' + ('"{0}"' -f $ResultFile))
     }
-    return @($base + ('"{0}"' -f $Plan.scriptPath) + '-Action' + [string]$Step.action + '-Unattended' + '-ResultFile' + ('"{0}"' -f $ResultFile))
+    $args2 = @($base + ('"{0}"' -f $Plan.scriptPath) + '-Action' + [string]$Step.action + '-Unattended' + '-ResultFile' + ('"{0}"' -f $ResultFile))
+    $forceProp = $Step.PSObject.Properties['force']
+    if ($forceProp -and [bool]$forceProp.Value) { $args2 += '-Force' }
+    return $args2
 }
 
 function Get-GIParentPidChain {

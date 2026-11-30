@@ -374,7 +374,10 @@ Background steps run as `pwsh -NoProfile -File Pipeline/Invoke-GISetupStep.ps1 -
 ## Maintain sub-steps
 
 `run.stages.Maintain.steps` is rebuilt at the start of every Maintain attempt from the config:
-`RevertFailedRun, SafetySnapshot, RemoveFailedRunSnapshots, PowerOn, CopyScript, CopyInstallers, StartWatcher, EnableUpdates, WindowsUpdate, Pkg:<Action>..., Reboot, Manifest, CleanupGuest, Finalize, PowerOff`.
+`RevertToStart, RevertFailedRun, SafetySnapshot, RemoveFailedRunSnapshots, PowerOn, CopyScript, CopyInstallers, StartWatcher, EnableUpdates, WindowsUpdate, Pkg:<Action>..., Reboot, Manifest, CollectGuestLogs, CleanupGuest, Finalize, PowerOff`.
+
+**Run options** (`run.options`, set when the run is queued: `Invoke-GIPipeline.ps1 -StartSnapshot <name> -SkipSafetySnapshot -ForceReinstall`, or the Advanced options of the Start run dialog):
+`startSnapshot` makes `RevertToStart` revert the powered-off golden VM to that snapshot (exact name or id) before anything else; without it the step is `Skipped`. `skipSafetySnapshot` makes `SafetySnapshot` take no `pre-maint-*` snapshot and record the snapshot the VM is on as `safetySnapshot` with `adopted: true`. `forceReinstall` adds `-Force` to every `Pkg:*` guest action, so the guest script reinstalls even when the installed version is current. `run.startSnapshot` ({ id, name }) is the snapshot the run started from (set by Preflight, updated by `RevertToStart`).
 EnableUpdates, WindowsUpdate and Pkg:* run inside the guest watcher (next section); the host mirrors them.
 Steps that don't apply are `Skipped` with the reason as message. `resumable` steps (RevertFailedRun, SafetySnapshot, RemoveFailedRunSnapshots, EnableUpdates,
 WindowsUpdate, Pkg:*) that succeeded before the resume point keep their result on a retry and aren't run again;
