@@ -116,21 +116,21 @@ Describe 'New-GIGoldenSnapshot' {
         Mock -ModuleName VDI-GIPipeline New-Snapshot { [pscustomobject]@{ Id = 'snap-new'; Name = $Name; Created = (Get-Date) } }
     }
 
-    It 'names a fresh seal by month and puts run id and KBs in the description' {
+    It 'names the snapshot Baseline yy.MM.dd.HHmm and puts run id and KBs in the description' {
         $run = New-GIRun -Config $cfg -RunId '20261130-084725'
         $s = New-GIGoldenSnapshot -Config $cfg -Run $run -Manifest @{ Horizon = '2512.0.0' } -Kbs @('KB5050001')
-        $s.name | Should -Match '^W11_\d{4}-\d{2}_sealed$'
+        $s.name | Should -Match '^Baseline \d{2}\.\d{2}\.\d{2}\.\d{4}$'
         @($s.kbs) | Should -Be @('KB5050001')
         Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 1 -Exactly -ParameterFilter { $Description -like 'Run 20261130-084725. KBs: KB5050001. Manifest: *' -and -not $Memory }
     }
 
-    It 'names a fix-forward seal N.1 under the snapshot it started from' {
+    It 'notes a fix forward in the description' {
         $run = New-GIRun -Config $cfg -RunId '20261201-090000'
         Set-GIRunOptions -Config $cfg -Run $run -FixForwardFrom '20261130-084725'
         Set-GIRunField -Run $run -Name 'startSnapshot' -Value ([pscustomobject]@{ id = 'n'; name = 'W11_2026-11_sealed' })
         $global:GISSCtx.Existing = @('W11_2026-11_sealed')
         $s = New-GIGoldenSnapshot -Config $cfg -Run $run
-        $s.name | Should -Be 'W11_2026-11_sealed.1'
+        $s.name | Should -Match '^Baseline '
         Should -Invoke -ModuleName VDI-GIPipeline New-Snapshot -Times 1 -Exactly -ParameterFilter { $Description -like '*Fix forward of W11_2026-11_sealed*' }
     }
 
@@ -192,7 +192,7 @@ Describe 'Lane 3: test pool fails' {
         $run.status = 'TestFailed'; Save-GIRun -Config $cfg -Run $run
         $new = New-GIRun -Config $cfg -RunId '20261201-090000'
         Initialize-GIFollowUpRun -Config $cfg -Run $new -FromRunId $run.runId -Action Redo
-        Get-GIRunOption -Run $new -Name 'startSnapshot' -Default '' | Should -Be ''
+        Get-GIRunOption -Run $new -Name 'startSnapshot' -Default '' | Should -Be 'W11_2026-10_sealed'
         $s = Get-GISnapshotState -Config $cfg
         $s.testing | Should -BeNullOrEmpty
         @($s.abandoned).name | Should -Be @('W11_2026-11_sealed')
@@ -331,7 +331,7 @@ Describe 'Lane 5: cleanup window and gate' {
     }
 }
 
-Describe 'Preflight: one sealed snapshot in flight' {
+Describe 'Preflight: one snapshot awaiting promotion at a time' {
     BeforeEach {
         $cfg = New-TestConfig
         InModuleScope VDI-GIPipeline {
@@ -344,8 +344,15 @@ Describe 'Preflight: one sealed snapshot in flight' {
         Mock -ModuleName VDI-GIPipeline Get-GIInstallerStatus { [pscustomobject]@{ Folder = $null } }
         Set-Roles $cfg $null $null (Ref 'n' 'W11_2026-11_sealed' '20261130-084725')
     }
-    It 'refuses a new run while another run''s snapshot has not reached production' {
-        { Invoke-GIStagePreflight -Config $cfg -Run (New-GIRun -Config $cfg -RunId '20261201-090000') } | Should -Throw "*'W11_2026-11_sealed' from run 20261130-084725*"
+    It 'refuses a new run while another run''s snapshot is awaiting approval' {
+        $h = New-GIRun -Config $cfg -RunId '20261130-084725'; $h.status = 'AwaitingApproval'; Save-GIRun -Config $cfg -Run $h
+        { Invoke-GIStagePreflight -Config $cfg -Run (New-GIRun -Config $cfg -RunId '20261201-090000') } | Should -Throw "*'W11_2026-11_sealed' from run 20261130-084725 is AwaitingApproval*"
+    }
+    It 'lets a new run start after that run failed on the test pool' {
+        $global:GISSCtx.Pools = @((New-TestPool -Id 'p-t' -Name 'TST'), (New-TestPool -Id 'p-a' -Name 'PRD-A'), (New-TestPool -Id 'p-b' -Name 'PRD-B'))
+        Mock -ModuleName VDI-GIPipeline Get-GIHorizonPool { $global:GISSCtx.Pools | Where-Object name -eq $Name | Select-Object -First 1 }
+        $h = New-GIRun -Config $cfg -RunId '20261130-084725'; $h.status = 'TestFailed'; Save-GIRun -Config $cfg -Run $h
+        { Invoke-GIStagePreflight -Config $cfg -Run (New-GIRun -Config $cfg -RunId '20261201-090000') } | Should -Not -Throw
     }
     It 'lets the fix-forward run of that snapshot through' {
         $global:GISSCtx.Pools = @((New-TestPool -Id 'p-t' -Name 'TST'), (New-TestPool -Id 'p-a' -Name 'PRD-A'), (New-TestPool -Id 'p-b' -Name 'PRD-B'))

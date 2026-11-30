@@ -1,7 +1,7 @@
-#----------------[ Golden image snapshot lifecycle: state, naming, drift, recovery, rollback, cleanup ]----------------
+#----------------[ Golden image snapshot lifecycle: state, recovery, rollback, cleanup ]----------------
 # Pools decide which snapshots live. Everything else gets merged.
 #
-#   Base (root, never removed) > Sealed N-1 (rollback) > Sealed N (prod) > running delta
+#   Base (root, never removed) > Baseline N-1 (rollback) > Baseline N (prod) > running delta
 #
 # state/snapshots.json records the roles the pipeline gave each sealed snapshot:
 #   prod        what production pools run (last promoted and post-checked)
@@ -12,15 +12,15 @@
 #   cleanupDue  set when production moves; the off-hours cleanup clears it
 #
 # Lanes (see docs/snapshot-lifecycle.webp):
-#   1 perfect run   start on prod, patch, seal, snapshot N, test, promote, cleanup
-#   2 fail early    collect guest logs, power off, revert to the start snapshot; nothing created or deleted
+#   1 perfect run   revert to the current snapshot, power on, patch, seal, power off, snapshot N, test, promote, cleanup
+#   2 fail early    collect guest logs, leave the VM for Retry; a new run reverts to its start snapshot. Nothing created
+#                   or deleted (GoldenImage.RevertOnFailure reverts at once instead)
 #   3 test fails    test pool back to prod first, then the operator picks fix forward (N.1 under N) or redo
 #   4 prod rollback every production pool back to N-1 by image push; N tagged and kept; GI VM untouched
 #   5 cleanup       off-hours, after pushes finished: keep in-use and role snapshots, delete the rest, consolidate
 
 $script:GISealedSnapshotPatterns = @('*_sealed', '*_sealed-*', '*_sealed.*', '*_drift', '*_drift-*')
 $script:GILegacySnapshotPatterns = @('GI-*', 'pre-maint-*')
-$script:GIDriftEventTypes = @('VmPoweredOnEvent', 'VmReconfiguredEvent', 'VmGuestRebootEvent', 'VmResettingEvent')
 
 #----- State file -----
 
@@ -167,38 +167,11 @@ function Set-GIAbandonedSnapshot {
 
 #----- Naming -----
 
-function New-GISealedSnapshotName {
-    <#
-    .SYNOPSIS
-      '<image>_<yyyy-MM>_sealed'. A second fresh seal in the same month gets '-2', '-3'.
-      A fix-forward seal is a child of the snapshot it fixes: '<parent>.1', '.2' (the parent's own '.N' is dropped).
-      Kind 'Drift' gives '<image>_<yyyy-MM-dd>_drift'.
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [string] $Image,
-        [AllowEmptyCollection()] [string[]] $Existing = @(),
-        [string] $FixForwardOf = '',
-        [ValidateSet('Sealed', 'Drift')] [string] $Kind = 'Sealed',
-        [datetime] $At = (Get-Date)
-    )
-    $img = ($Image.Trim() -replace '[^\w.-]', '-')
-    if ($FixForwardOf) {
-        $base = $FixForwardOf -replace '\.\d+$', ''
-        for ($i = 1; ; $i++) { $n = "$base.$i"; if ($Existing -notcontains $n) { return $n } }
-    }
-    $base = if ($Kind -eq 'Drift') { "${img}_$($At.ToString('yyyy-MM-dd'))_drift" } else { "${img}_$($At.ToString('yyyy-MM'))_sealed" }
-    if ($Existing -notcontains $base) { return $base }
-    for ($i = 2; ; $i++) { $n = "$base-$i"; if ($Existing -notcontains $n) { return $n } }
-}
-
 function Get-GIManagedSnapshotPatterns {
-    # Names retention may remove: sealed and drift snapshots, plus the legacy names of earlier versions.
+    # Names retention may remove: '<NamePrefix> *' Baselines, plus names this pipeline used before
+    # ('*_sealed*', '*_drift*', 'GI-*', 'pre-maint-*'). The root snapshot is never removed whatever its name.
     param([Parameter(Mandatory)] [hashtable] $Config)
-    $legacyPrefix = [string](Get-GIConfigValue $Config 'Snapshots.NamePrefix' 'Baseline')
-    $legacy = @($script:GILegacySnapshotPatterns)
-    if ($legacyPrefix.Trim()) { $legacy += "$($legacyPrefix.Trim()) *" }
-    return @(@($script:GISealedSnapshotPatterns) + $legacy | Select-Object -Unique)
+    return @(@("$(Get-GISnapshotNamePrefix -Config $Config) *") + @($script:GISealedSnapshotPatterns) + @($script:GILegacySnapshotPatterns) | Select-Object -Unique)
 }
 
 function Format-GISnapshotDescription {
@@ -208,37 +181,6 @@ function Format-GISnapshotDescription {
     $d = "Run $RunId. $(if ($Note) { "$Note. " })KBs: $kbText. Manifest: $($Manifest | ConvertTo-Json -Compress)"
     if ($d.Length -gt 4000) { $d = $d.Substring(0, 3997) + '...' }
     return $d
-}
-
-#----- Drift (lane 1: the VM changed since its snapshot) -----
-
-function Test-GIDriftEvent {
-    param([Parameter(Mandatory)] $VIEvent)
-    $names = @($VIEvent.PSObject.TypeNames | ForEach-Object { ($_ -split '\.')[-1] })
-    if ($VIEvent.PSObject.Properties['EventTypeId'] -and $VIEvent.EventTypeId) { $names += ([string]$VIEvent.EventTypeId -split '\.')[-1] }
-    return [bool]($names | Where-Object { $script:GIDriftEventTypes -contains $_ })
-}
-
-function Get-GIVmDrift {
-    <#
-    .SYNOPSIS
-      Did the VM change since it was last put on its current snapshot? Looks for power-on and reconfigure events after
-      max(snapshot created, last revert). Returns @{ Drift; Snapshot; Events; Error }. Unreadable events count as drift:
-      a spare snapshot is cheap, lost manual work isn't.
-    #>
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] $VM)
-    $cur = @(Get-Snapshot -VM $VM -ErrorAction SilentlyContinue | Where-Object { $_.IsCurrent }) | Select-Object -First 1
-    if (-not $cur) { return [pscustomobject]@{ Drift = $false; Snapshot = $null; Events = @(); Error = 'The VM has no snapshot' } }
-    $since = [datetime]$cur.Created
-    try {
-        $rev = Get-GIVmRevertEvent -VM $VM -Since $since
-        if ($rev -and [datetime]$rev.CreatedTime -gt $since) { $since = [datetime]$rev.CreatedTime }
-        $ev = @(Get-VIEvent -Entity $VM -Start $since.AddSeconds(1) -MaxSamples 2000 -ErrorAction Stop | Where-Object { Test-GIDriftEvent $_ })
-    } catch {
-        return [pscustomobject]@{ Drift = $true; Snapshot = $cur; Events = @(); Error = "Couldn't read vCenter events ($($_.Exception.Message))" }
-    }
-    [pscustomobject]@{ Drift = ($ev.Count -gt 0); Snapshot = $cur; Events = $ev; Error = $null }
 }
 
 #----- Lane 2: revert on a failed Maintain -----
@@ -485,7 +427,10 @@ function Initialize-GIFollowUpRun {
     if ($Action -eq 'FixForward') {
         Set-GIRunOptions -Config $Config -Run $Run -StartSnapshot ([string]$src.snapshot.name) -FixForwardFrom $FromRunId
     } else {
-        $null = Set-GIAbandonedSnapshot -Config $Config -RunId $FromRunId
+        $st = Set-GIAbandonedSnapshot -Config $Config -RunId $FromRunId
+        # Redo starts over from production; without one recorded, from the snapshot N was built on
+        $from = if ($st.prod) { [string]$st.prod.name } else { [string](Get-GIObjProp (Get-GIRunProp $src 'startSnapshot') 'name' '') }
+        if ($from) { Set-GIRunOptions -Config $Config -Run $Run -StartSnapshot $from }
     }
     $tf = Get-GIRunProp $src 'testFailed'
     if (-not $tf) { $tf = [pscustomobject]@{ at = $null; testPool = $null; resolution = $null } }

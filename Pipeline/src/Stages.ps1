@@ -255,7 +255,10 @@ function Invoke-GIStagePreflight {
     $st = Get-GISnapshotState -Config $Config
     $ff = [string](Get-GIRunOption -Run $Run -Name 'fixForwardFrom' -Default '')
     if ($st.testing -and $st.testing.runId -and $st.testing.runId -ne $Run.runId -and $ff -ne $st.testing.runId) {
-        throw "Snapshot '$($st.testing.name)' from run $($st.testing.runId) hasn't reached production yet. Approve or reject it, or pick Fix forward or Redo on that run, before starting another."
+        $holder = try { [string](Get-GIRun -Config $Config -RunId $st.testing.runId).status } catch { '' }
+        if ($holder -in 'AwaitingApproval', 'Scheduled') {
+            throw "Snapshot '$($st.testing.name)' from run $($st.testing.runId) is $holder. Approve, reject or wait for its promotion before starting another run."
+        }
     }
 
     # Say which snapshot this run starts from (the operator can choose another one with the Start snapshot option)
@@ -292,8 +295,7 @@ function Get-GIMaintainStepPlan {
     $hasInstallers = [bool](Resolve-GIInstallerSourceDir -Config $Config)
     $plan = [System.Collections.Generic.List[object]]::new()
     $add = { param($Id, $Label, $Resumable, $Applies = $true, $SkipReason = '') $plan.Add([pscustomobject]@{ Id = $Id; Label = $Label; Resumable = $Resumable; Applies = $Applies; SkipReason = $SkipReason }) }
-    & $add 'DriftCheck' 'Check for changes since the last seal' $true
-    & $add 'RevertToStart' 'Go to start snapshot' $true
+    & $add 'RevertToStart' 'Revert to start snapshot' $true
     & $add 'PowerOn' 'Power on, wait for guest' $false
     & $add 'CopyScript' 'Copy guest script' $false ([bool](Get-GIConfigValue $Config 'GoldenImage.CopyScript' $true)) 'CopyScript is off'
     & $add 'CopyInstallers' 'Copy installers' $false $hasInstallers 'No installer folder set'
@@ -357,14 +359,14 @@ function Invoke-GIMaintainStep {
 function Invoke-GIStageMaintain {
     <#
     .SYNOPSIS
-      Lane 1 up to the seal: drift check, start snapshot (production by default), Windows Update, package installs,
-      finalize and power off, as tracked sub-steps (run.stages.Maintain.steps). No pre-patch snapshot: the start
-      snapshot is the revert point.
+      Revert to the start snapshot (the one the VM is on, or the one chosen for the run), power on, Windows Update,
+      package installs, finalize and power off, as tracked sub-steps (run.stages.Maintain.steps). The revert discards
+      anything not in a snapshot (manual edits, a failed run's leftovers). No other snapshot is taken here.
     .DESCRIPTION
-      Lane 2: when a step fails, guest logs are pulled first, then (GoldenImage.RevertOnFailure, default on) the VM is
-      powered off and reverted to the start snapshot, so the next attempt starts over. With RevertOnFailure off the VM
-      is left as it is and a retry resumes at the first unfinished step; -FromStep picks the step ('DriftCheck' restarts
-      everything). If the VM was reverted since the last attempt started, the earlier work is gone, so Maintain restarts.
+      When a step fails, guest logs are pulled and the VM is left as it is, so a retry resumes at the first unfinished
+      step; -FromStep picks the step ('RevertToStart' restarts everything). With GoldenImage.RevertOnFailure on, the VM
+      is also powered off and reverted, and the retry starts over. If the VM was reverted since the last attempt started,
+      the earlier work is gone, so Maintain restarts.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)] [hashtable] $Config, [Parameter(Mandatory)] $Run, [string] $FromStep = '')
@@ -378,10 +380,10 @@ function Invoke-GIStageMaintain {
     # A revert since the earlier attempt started throws away its work: resume isn't safe
     $prev = @(Get-GIStepList -Run $Run)
     $resumeFrom = $FromStep
-    $snapSteps = @('DriftCheck', 'RevertToStart')
+    $snapSteps = @('RevertToStart')
     if ([bool](Get-GIRunProp $Run 'revertedOnFailure')) {
         # The last attempt failed and the VM went back to the start snapshot: its work is gone
-        $resumeFrom = 'DriftCheck'
+        $resumeFrom = 'RevertToStart'
         Set-GIRunField -Run $Run -Name 'revertedOnFailure' -Value $false
     }
     $earliest = @($prev | Where-Object { $_.startedAt -and $_.id -notin $snapSteps } | ForEach-Object { [datetime]$_.startedAt } | Sort-Object) | Select-Object -First 1
@@ -391,17 +393,17 @@ function Invoke-GIStageMaintain {
         $after = ([datetime]$ownRevert.endedAt).AddMinutes(1)
         if ($earliest -lt $after) { $earliest = $after }
     }
-    if ($resumeFrom -ne 'DriftCheck' -and $earliest -and @($prev | Where-Object { $_.status -eq 'Succeeded' -and $_.resumable -and $_.id -notin $snapSteps }).Count) {
+    if ($resumeFrom -ne 'RevertToStart' -and $earliest -and @($prev | Where-Object { $_.status -eq 'Succeeded' -and $_.resumable -and $_.id -notin $snapSteps }).Count) {
         try {
             $rev = Get-GIVmRevertEvent -VM $ctx.vm -Since $earliest
             if ($rev) {
                 Write-GILog -Config $Config -RunId $Run.runId -Level Warn -Message "Golden VM was reverted to a snapshot at $($rev.CreatedTime) by $($rev.UserName); restarting Maintain from the beginning."
-                $resumeFrom = 'DriftCheck'
+                $resumeFrom = 'RevertToStart'
                 $ctx.reverted = $true
             }
         } catch {
             Write-GILog -Config $Config -RunId $Run.runId -Level Warn -Message "Couldn't read vCenter events to check for a snapshot revert ($($_.Exception.Message)); restarting Maintain from the beginning to be safe."
-            $resumeFrom = 'DriftCheck'
+            $resumeFrom = 'RevertToStart'
         }
     }
     $plan = Get-GIMaintainStepPlan -Config $Config -Run $Run
@@ -420,8 +422,8 @@ function Invoke-GIStageMaintain {
         & $collectOnFailure
         if ($ctx.recovered -or -not $ctx.touched) { return }
         $ctx.recovered = $true
-        if (-not [bool](Get-GIConfigValue $Config 'GoldenImage.RevertOnFailure' $true)) {
-            Write-GILog -Config $Config -RunId $Run.runId -Level Warn -Message 'GoldenImage.RevertOnFailure is off: golden VM left as it is for inspection; a retry resumes at the failed step.'
+        if (-not [bool](Get-GIConfigValue $Config 'GoldenImage.RevertOnFailure' $false)) {
+            Write-GILog -Config $Config -RunId $Run.runId -Level Warn -Message 'Golden VM left as it failed: Retry resumes at the failed step; a new run reverts to the start snapshot first.'
             return
         }
         $m = Invoke-GIMaintainFailureRecovery -Config $Config -Run $Run -VM $ctx.vm
@@ -433,58 +435,29 @@ function Invoke-GIStageMaintain {
         catch { if ($Id -notin 'CollectGuestLogs', 'CleanupGuest') { & $recoverOnFailure }; throw }
     }
 
-    & $step 'DriftCheck' {
-        # Lane 1 drift note: if the VM changed since it was put on its snapshot, keep that work in a snapshot first
-        $ctx.vm = Get-VM -Id $ctx.vm.Id
-        if ($ctx.vm.PowerState -ne 'PoweredOff') { throw "Golden VM is $($ctx.vm.PowerState); power it off so the pipeline can run." }
-        $d = Get-GIVmDrift -VM $ctx.vm
-        if (-not $d.Snapshot) { return 'The VM has no snapshot to compare with' }
-        if (-not $d.Drift) { return "No changes since $($d.Snapshot.Name)" }
-        $why = if ($d.Error) { "$($d.Error); assuming it changed" } else { "$(@($d.Events).Count) power-on or reconfigure event(s) since $($d.Snapshot.Name)" }
-        $existing = @(Get-Snapshot -VM $ctx.vm -ErrorAction Stop | ForEach-Object { [string]$_.Name })
-        $name = New-GISealedSnapshotName -Image $ctx.vm.Name -Existing $existing -Kind Drift
-        $snap = New-Snapshot -VM $ctx.vm -Name $name -Description "Drift found by run $($Run.runId): $why" -Memory:$false -Quiesce:$false -Confirm:$false -ErrorAction Stop
-        $warn = "Golden VM changed outside the pipeline since $($d.Snapshot.Name) ($why). Saved as $($snap.Name); this run builds on it unless a start snapshot was chosen."
-        $ctx.data.warnings = @($ctx.data.warnings) + $warn
-        $ctx.data.drift = [pscustomobject]@{ id = [string]$snap.Id; name = [string]$snap.Name; after = [string]$d.Snapshot.Name; reason = $why }
-        Set-GIRunField -Run $Run -Name 'drift' -Value $ctx.data.drift
-        Save-GIRun -Config $Config -Run $Run
-        Write-GILog -Config $Config -RunId $Run.runId -Level Warn -Message $warn
-        "Took $($snap.Name): $why"
-    }
-
     & $step 'RevertToStart' {
-        # Start snapshot: the operator's choice, else the drift snapshot just taken, else production (Sealed N-1)
+        # Start from the snapshot the VM is on (or the one chosen for this run). Reverting discards anything that isn't
+        # in a snapshot: manual edits and a failed run's leftovers never end up in the next Baseline.
         $want = [string](Get-GIRunOption -Run $Run -Name 'startSnapshot' -Default '')
         $ctx.vm = Get-VM -Id $ctx.vm.Id
-        if ($ctx.vm.PowerState -ne 'PoweredOff') { throw "Golden VM is $($ctx.vm.PowerState); power it off before choosing the start snapshot." }
+        if ($ctx.vm.PowerState -ne 'PoweredOff') { throw "Golden VM is $($ctx.vm.PowerState); power it off so the pipeline can run." }
         $all = @(Get-Snapshot -VM $ctx.vm -ErrorAction Stop)
         $why = 'chosen for this run'
         if (-not $want) {
-            $driftNow = Get-GIRunProp $Run 'drift'
-            $st = Get-GISnapshotState -Config $Config
-            if ($driftNow -and $driftNow.id) { $want = [string]$driftNow.id; $why = 'drift snapshot' }
-            elseif ($st.prod) { $want = $(if ($st.prod.id -and @($all | Where-Object { [string]$_.Id -eq [string]$st.prod.id }).Count) { [string]$st.prod.id } else { [string]$st.prod.name }); $why = 'production snapshot' }
-            else {
-                $cur = @($all | Where-Object { $_.IsCurrent }) | Select-Object -First 1
-                if (-not $cur) { return 'The VM has no snapshot: a failure in this run cannot be reverted' }
-                $want = [string]$cur.Id; $why = 'no production snapshot recorded yet; using the current one'
-            }
+            $cur = @($all | Where-Object { $_.IsCurrent }) | Select-Object -First 1
+            if (-not $cur) { return 'The VM has no snapshot to start from; nothing reverted' }
+            $want = [string]$cur.Id; $why = 'current snapshot'
         }
         $hits = @($all | Where-Object { $_.Name -eq $want -or [string]$_.Id -eq $want })
         if ($hits.Count -eq 0) { throw "Start snapshot '$want' not found on $($ctx.vm.Name). Snapshots: $((@($all | ForEach-Object { $_.Name }) -join ', '))." }
         if ($hits.Count -gt 1) { throw "More than one snapshot on $($ctx.vm.Name) is named '$want'; rename one or use its id." }
         $target = $hits[0]
-        if ($target.IsCurrent) { $msg = "Already on $($target.Name) ($why)" }
-        else {
-            Set-VM -VM $ctx.vm -Snapshot $target -Confirm:$false -ErrorAction Stop | Out-Null
-            $ctx.vm = Get-VM -Id $ctx.vm.Id
-            Write-GILog -Config $Config -RunId $Run.runId -Level Warn -Message "Reverted golden VM to '$($target.Name)' ($why)."
-            $msg = "Reverted to $($target.Name) ($why)"
-        }
+        Set-VM -VM $ctx.vm -Snapshot $target -Confirm:$false -ErrorAction Stop | Out-Null
+        $ctx.vm = Get-VM -Id $ctx.vm.Id
+        Write-GILog -Config $Config -RunId $Run.runId -Message "Reverted golden VM to '$($target.Name)' ($why); changes not in a snapshot are discarded."
         Set-GIRunField -Run $Run -Name 'startSnapshot' -Value ([pscustomobject]@{ id = [string]$target.Id; name = [string]$target.Name })
         Save-GIRun -Config $Config -Run $Run
-        $msg
+        "Reverted to $($target.Name) ($why)"
     }
 
     & $step 'PowerOn' {

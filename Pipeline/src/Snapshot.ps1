@@ -1,8 +1,8 @@
 #----------------[ Golden image snapshot creation + retention ]----------------
-# Naming, state roles and the lane overview live in SnapshotState.ps1.
+# New snapshots: '<Snapshots.NamePrefix> yy.MM.dd.HHmm'. State roles and the lane overview live in SnapshotState.ps1.
 #
-# Retention (lane 5) only touches snapshots the pipeline manages: '*_sealed*', '*_drift*', and the names of
-# earlier versions ('<Snapshots.NamePrefix> *', 'GI-*', 'pre-maint-*'). Anything else, including the root, is kept.
+# Retention (lane 5) only touches snapshots the pipeline manages: '<Snapshots.NamePrefix> *', and names this pipeline
+# used before ('*_sealed*', '*_drift*', 'GI-*', 'pre-maint-*'). Anything else, including the root, is kept.
 # A managed snapshot is kept when it is:
 #   - used by any Horizon pool, or the target of a pending push (and, with ProtectAncestors, any parent of that target)
 #   - the production snapshot, the rollback point (N-1), in testing, or tagged rolled back
@@ -94,11 +94,27 @@ function ConvertTo-GISnapshotInfo {
     }
 }
 
+function Get-GISnapshotNamePrefix {
+    param([Parameter(Mandatory)] [hashtable] $Config)
+    $p = [string](Get-GIConfigValue $Config 'Snapshots.NamePrefix' 'Baseline')
+    if (-not $p.Trim()) { $p = 'Baseline' }
+    return $p.Trim()
+}
+
+function New-GISnapshotName {
+    # '<prefix> yy.MM.dd.HHmm'; '-2', '-3' when that name is already on the VM (two seals in one minute)
+    param([Parameter(Mandatory)] [string] $Prefix, [AllowEmptyCollection()] [string[]] $Existing = @(), [datetime] $At = (Get-Date))
+    $base = "$Prefix $($At.ToString('yy.MM.dd.HHmm'))"
+    if ($Existing -notcontains $base) { return $base }
+    for ($i = 2; ; $i++) { $n = "$base-$i"; if ($Existing -notcontains $n) { return $n } }
+}
+
 function New-GIGoldenSnapshot {
     <#
     .SYNOPSIS
-      Snapshots the powered-off, sealed golden VM as '<image>_<yyyy-MM>_sealed' (fix forward: '<parent>.1'), with the
-      run id, installed KBs and version manifest in the description. Memory and quiesce off: small delta, clean push.
+      Snapshots the powered-off, sealed golden VM as '<Snapshots.NamePrefix> yy.MM.dd.HHmm' (default
+      'Baseline 26.11.30.1405'), with the run id, installed KBs and version manifest in the description.
+      Memory and quiesce off: small delta, clean push.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -112,13 +128,12 @@ function New-GIGoldenSnapshot {
         throw "Golden VM '$($vm.Name)' is $($vm.PowerState); it must be powered off (sealed) before the snapshot."
     }
     $existing = @(Get-Snapshot -VM $vm -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
-    $parent = ''
     $note = ''
     if (Get-GIRunOption -Run $Run -Name 'fixForwardFrom' -Default '') {
         $start = Get-GIRunProp $Run 'startSnapshot'
-        if ($start -and $start.name) { $parent = [string]$start.name; $note = "Fix forward of $parent" }
+        if ($start -and $start.name) { $note = "Fix forward of $($start.name)" }
     }
-    $name = New-GISealedSnapshotName -Image $vm.Name -Existing $existing -FixForwardOf $parent
+    $name = New-GISnapshotName -Prefix (Get-GISnapshotNamePrefix -Config $Config) -Existing $existing
     $desc = Format-GISnapshotDescription -RunId $Run.runId -Kbs $Kbs -Manifest $Manifest -Note $note
 
     if (-not $PSCmdlet.ShouldProcess($vm.Name, "Create snapshot $name")) { return }

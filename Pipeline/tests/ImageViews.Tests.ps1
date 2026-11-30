@@ -260,7 +260,7 @@ Describe 'Run page' {
         $d.run | Add-Member -NotePropertyName startSnapshot -NotePropertyValue ([pscustomobject]@{ id = 'n1'; name = 'W11_2026-10_sealed' })
         $a = New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx 'Admin')
         $a | Should -Match 'powered off and reverted to W11_2026-10_sealed'
-        $a | Should -Match 'starts from the production snapshot'
+        $a | Should -Match 'A new run reverts to the snapshot this run started from first'
     }
     It 'test failed: fix forward and redo for Admin, the follow-up once chosen' {
         $d = Detail 'TestFailed' 'Validate'

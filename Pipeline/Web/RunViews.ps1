@@ -286,7 +286,7 @@ function New-GIRunPage {
         $btnHtml = ''
         if ($Ctx.IsAdmin) {
             $stepIdx = if ($f) { [array]::IndexOf($steps, $f) + 1 } else { 1 }
-            $btnHtml = "<div class=""btnrow"">$(New-GIButton -Label 'Retry from this step' -Variant dangerline -OpensDialog 'dlg-retry')$(New-GIButton -Label 'Start a new run' -OpensDialog "dlg-start-$($Summary.id)")</div><p class=""muted small"">A new run starts from the production snapshot.</p>"
+            $btnHtml = "<div class=""btnrow"">$(New-GIButton -Label 'Retry from this step' -Variant dangerline -OpensDialog 'dlg-retry')$(New-GIButton -Label 'Start a new run' -OpensDialog "dlg-start-$($Summary.id)")</div><p class=""muted small"">Retry resumes at the failed step. A new run reverts to the snapshot this run started from first.</p>"
             $stepInput = if ($f) { "<input type=""hidden"" name=""step"" value=""$(ConvertTo-GIHtml $f.id)"">" } else { '' }
             $dialogs += New-GIModal -Id 'dlg-retry' -Title "Retry from ${label}?" -BodyHtml "<p>The run continues from $(if ($f) { "step $stepIdx" } else { ConvertTo-GIHtml $label }). Steps that already succeeded keep their results and do not run again.</p>$stepInput" -ConfirmLabel 'Retry from this step' -Api "POST /api/images/$id/runs/$rid/retry"
             $dialogs += New-GIStartRunDialog -Summary $Summary
@@ -307,7 +307,7 @@ function New-GIRunPage {
             $btnHtml = "<div class=""btnrow"">$(New-GIButton -Label 'Fix forward from this snapshot' -Variant pri -OpensDialog 'dlg-fixforward')$(New-GIButton -Label 'Redo from production' -Variant dangerline -OpensDialog 'dlg-redo')</div>"
             $snapH = "<span class=""mono"">$(ConvertTo-GIHtml $snapName)</span>"
             $frBox = '<div class="field"><label><input type="checkbox" name="forceReinstall" value="on"> Force reinstall of the selected packages</label></div>'
-            $dialogs += New-GIModal -Id 'dlg-fixforward' -Title 'Fix forward?' -ConfirmLabel 'Start fix forward' -Api "POST /api/images/$id/runs/$rid/fixforward" -Then reload -BodyHtml "<p>A new run reverts the golden VM to $snapH, applies your fix (updated settings, installers or fix scripts), seals it again and snapshots it as the next point release under it. That snapshot is retested on the test pool before production sees it. $snapH is removed by the cleanup once nothing uses it.</p>$frBox"
+            $dialogs += New-GIModal -Id 'dlg-fixforward' -Title 'Fix forward?' -ConfirmLabel 'Start fix forward' -Api "POST /api/images/$id/runs/$rid/fixforward" -Then reload -BodyHtml "<p>A new run starts on $snapH, applies your fix (updated settings, installers or fix scripts), seals it again and takes the next Baseline on top of it. That snapshot is retested on the test pool before production sees it. $snapH is removed by the cleanup once nothing uses it.</p>$frBox"
             $dialogs += New-GIModal -Id 'dlg-redo' -Title 'Redo from production?' -ConfirmLabel 'Redo' -ConfirmVariant danger -Api "POST /api/images/$id/runs/$rid/redo" -Then reload -BodyHtml "<p>$snapH is abandoned and the cleanup removes it. A new run reverts the golden VM to the production snapshot and patches it from scratch.</p>"
         }
         $alert = "<div class=""alert"" role=""alert"" data-region=""alert""><strong>The test pool failed validation</strong> $(Format-GIDate $run.updatedAt). <a href=""#failed"">Jump to checks</a><p>$(ConvertTo-GIHtml $poolLine). The new snapshot is kept so you can fix forward from it.</p>$btnHtml</div>"

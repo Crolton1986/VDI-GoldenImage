@@ -25,7 +25,7 @@
     WindowsUpdate     = @{ Enabled = $true; MaxPasses = 5 }
     FinalizeAction    = 'Finalize'
     PowerOffTimeoutMin = 90
-    RevertOnFailure    = $true   # a failed Maintain: collect guest logs, power off, revert to the start snapshot
+    RevertOnFailure    = $false  # $true: a failed Maintain powers off and reverts at once (no Retry from step)
     ActionTimeoutMin  = 60    # minutes per package install before it's stopped and the step fails
     GuestWorkDir      = 'C:\ProgramData\VDI\Pipeline'   # pipeline-owned guest folder; deleted by CleanupGuest
     Watcher = @{ LogPollSec = 10; IdlePollSec = 60; StatusPollSec = 60; WatchingWindowSec = 30
@@ -49,10 +49,9 @@
     MaxRecreateAttempts = 2
   }
 
-  # Snapshot lifecycle. New snapshots: '<VM>_<yyyy-MM>_sealed' (fix forward: '<parent>.1'); drift: '<VM>_<yyyy-MM-dd>_drift'.
+  # Snapshot lifecycle. Each run reverts to the VM's current snapshot, patches, powers off and takes '<NamePrefix> yy.MM.dd.HHmm'.
   # Kept: root > rollback (N-1) > production (N), plus anything a pool uses, one in testing and any tagged rolled back.
   # Cleanup runs off-hours inside CleanupWindow once production moved (Prune = $false => report only).
-  # NamePrefix only matters for snapshots named by earlier versions ('<NamePrefix> yy.MM.dd.HHmm'), which cleanup may remove.
   # ProtectAncestors: keep every parent of a snapshot a push is still pending for.
   Snapshots = @{
     NamePrefix = 'Baseline'; MaxChainDepth = 10; Prune = $false; ProtectAncestors = $true
