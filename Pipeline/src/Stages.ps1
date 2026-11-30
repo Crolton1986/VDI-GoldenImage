@@ -945,10 +945,11 @@ function Invoke-GIStageValidate {
 
     if ($failed.Count) {
         # Lane 3: move the test pool off N before anything else; N itself is kept for fix forward
-        try { $back = Invoke-GITestPoolRevert -Config $Config -Run $Run }
+        $pushedBack = $false
+        try { $back = Invoke-GITestPoolRevert -Config $Config -Run $Run; $pushedBack = $back -like '*pushed back to*' }
         catch { $back = "Pushing the test pool back failed: $($_.Exception.Message)" }
         Write-GILog -Config $Config -RunId $Run.runId -Message $back -Level Warn
-        Set-GIRunField -Run $Run -Name 'testFailed' -Value ([pscustomobject]@{ at = (Get-Date).ToString('o'); testPool = $back; resolution = $null })
+        Set-GIRunField -Run $Run -Name 'testFailed' -Value ([pscustomobject]@{ at = (Get-Date).ToString('o'); testPool = $back; pushedBack = $pushedBack; resolution = $null })
         Save-GIRun -Config $Config -Run $Run
     }
 

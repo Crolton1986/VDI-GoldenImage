@@ -304,7 +304,11 @@ function New-GIRunPage {
             $rid2 = ConvertTo-GIHtml ([string](Get-GIValue $res 'runId' ''))
             $btnHtml = "<p>$(if ([string](Get-GIValue $res 'action' '') -eq 'FixForward') { 'Fixed forward' } else { 'Redone' }) in run <a class=""mono"" href=""/images/$id/runs/$rid2"">$rid2</a>.</p>"
         } elseif ($Ctx.IsAdmin) {
-            $btnHtml = "<div class=""btnrow"">$(New-GIButton -Label 'Fix forward from this snapshot' -Variant pri -OpensDialog 'dlg-fixforward')$(New-GIButton -Label 'Redo from production' -Variant dangerline -OpensDialog 'dlg-redo')</div>"
+            $btnHtml = "<div class=""btnrow"">$(New-GIButton -Label 'Retry validation' -Variant pri -OpensDialog 'dlg-retry-validate')$(New-GIButton -Label 'Fix forward from this snapshot' -OpensDialog 'dlg-fixforward')$(New-GIButton -Label 'Redo from production' -Variant dangerline -OpensDialog 'dlg-redo')</div>"
+            $repush = [bool](Get-GIValue $tf 'pushedBack' $false)
+            $rvBody = if ($repush) { "<p>The test pool was moved back to production after the failure, so it is pushed to <span class=""mono"">$(ConvertTo-GIHtml $snapName)</span> again first, then validated. Use this after fixing something outside the image, such as the clone guest credential.</p>" }
+                      else { "<p>Validation runs again on the test pool, which is still on <span class=""mono"">$(ConvertTo-GIHtml $snapName)</span>. Use this after fixing something outside the image, such as the clone guest credential.</p>" }
+            $dialogs += New-GIModal -Id 'dlg-retry-validate' -Title 'Retry validation?' -ConfirmLabel 'Retry validation' -Api "POST /api/images/$id/runs/$rid/retry" -Then reload -BodyHtml $rvBody
             $snapH = "<span class=""mono"">$(ConvertTo-GIHtml $snapName)</span>"
             $frBox = '<div class="field"><label><input type="checkbox" name="forceReinstall" value="on"> Force reinstall of the selected packages</label></div>'
             $dialogs += New-GIModal -Id 'dlg-fixforward' -Title 'Fix forward?' -ConfirmLabel 'Start fix forward' -Api "POST /api/images/$id/runs/$rid/fixforward" -Then reload -BodyHtml "<p>A new run starts on $snapH, applies your fix (updated settings, installers or fix scripts), seals it again and takes the next Baseline on top of it. That snapshot is retested on the test pool before production sees it. $snapH is removed by the cleanup once nothing uses it.</p>$frBox"

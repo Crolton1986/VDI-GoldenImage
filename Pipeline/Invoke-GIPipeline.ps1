@@ -180,7 +180,14 @@ try {
                   elseif ($Stage -eq 'All') { $all }
                   else { @($Stage) }
         $run = if ($Stage -eq 'All' -and -not $FromStage) { New-GIRun -Config $config } else { Resolve-Run }
-        if ($run.status -in 'Scheduled', 'Completed', 'RolledBack', 'TestFailed') { throw "Run $($run.runId) is $($run.status); start a new run instead$(if ($run.status -eq 'TestFailed') { ' (fix forward or redo)' })." }
+        if ($run.status -in 'Scheduled', 'Completed', 'RolledBack') { throw "Run $($run.runId) is $($run.status); start a new run instead." }
+        if ($run.status -eq 'TestFailed') {
+            # Retry of a test failure: only TestPush or Validate, and only while no fix forward or redo has followed it
+            $tf = Get-GIRunProp $run 'testFailed'
+            if ($tf -and (Get-GIObjProp $tf 'resolution' $null)) { throw "Run $($run.runId) was already followed up by run $((Get-GIObjProp $tf 'resolution' $null).runId)." }
+            if (@($stages | Where-Object { $_ -notin 'TestPush', 'Validate' }).Count) { throw "Run $($run.runId) failed on the test pool; retry it from TestPush or Validate, or start a fix forward or redo." }
+            Set-GIRunField -Run $run -Name 'testFailed' -Value $null
+        }
         $run.goldenVm = $config.GoldenImage.VmName
         $optArgs = @{ Config = $config; Run = $run }
         if ($StartSnapshot) { $optArgs.StartSnapshot = $StartSnapshot }

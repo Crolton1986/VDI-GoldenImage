@@ -167,6 +167,8 @@ Describe 'Lane 3: test pool fails' {
         $saved = Get-GIRun -Config $cfg -RunId $run.runId
         $saved.status | Should -Be 'TestFailed'
         $saved.testFailed.testPool | Should -Be "Test pool 'TST' pushed back to W11_2026-10_sealed"
+        $saved.testFailed.pushedBack | Should -BeTrue
+        Get-GITestRetryStage -Run $saved | Should -Be 'TestPush'
         (Get-GISnapshotState -Config $cfg).testing.name | Should -Be 'W11_2026-11_sealed'
     }
 

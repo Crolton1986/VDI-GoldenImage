@@ -190,6 +190,23 @@ Describe 'Image API' {
             (Api POST '/api/images/w11-gi-01/rollback' @{} -Role Approver -Options @{ RollbackProductionRunner = $runner }).Code | Should -Be 403
             (Get-GIAudit -Config (Cfg) -Last 10 | Where-Object action -eq 'production.rollback').Count | Should -BeGreaterThan 0
         }
+        It 'retries a test failure from Validate, or from TestPush when the test pool was moved back' {
+            $ic = Get-GIImageConfig -Config (Cfg) -ImageId 'w11-gi-01'
+            $r = New-GIRun -Config $ic; $r.status = 'TestFailed'; $r.currentStage = 'Validate'
+            Set-GIRunField -Run $r -Name 'testFailed' -Value ([pscustomobject]@{ at = 'x'; testPool = 'left'; pushedBack = $false; resolution = $null })
+            Save-GIRun -Config $ic -Run $r
+            (Api POST "/api/images/w11-gi-01/runs/$($r.runId)/retry" @{ step = 'Pkg:Horizon' }).Code | Should -Be 202
+            $q = Get-GIPendingRunRequest -Config $ic
+            $q.stage | Should -Be 'Validate'
+            $q.step | Should -BeNullOrEmpty
+            Remove-Item (Get-GIRequestPath $ic)
+            $r.testFailed.pushedBack = $true; Save-GIRun -Config $ic -Run $r
+            (Api POST "/api/images/w11-gi-01/runs/$($r.runId)/retry" @{}).Code | Should -Be 202
+            (Get-GIPendingRunRequest -Config $ic).stage | Should -Be 'TestPush'
+            Remove-Item (Get-GIRequestPath $ic)
+            $r.testFailed.resolution = [pscustomobject]@{ action = 'FixForward'; runId = '20261201-090000' }; Save-GIRun -Config $ic -Run $r
+            (Api POST "/api/images/w11-gi-01/runs/$($r.runId)/retry" @{}).Code | Should -Be 409
+        }
         It 'queues fix forward and redo only for a run that failed on the test pool' {
             $ic = Get-GIImageConfig -Config (Cfg) -ImageId 'w11-gi-01'
             $r = New-GIRun -Config $ic; $r.status = 'Failed'; Save-GIRun -Config $ic -Run $r

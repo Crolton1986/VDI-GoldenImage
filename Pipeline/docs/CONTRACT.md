@@ -504,7 +504,7 @@ All under `/api`, JSON. Errors: `{ "error": "text", "errorId": "8 hex chars" }` 
 | `POST /images/{id}/pause`, `/resume` | Admin | |
 | `DELETE /images/{id}` | Admin | removes the image from the config only; 409 while a run is active |
 | `POST /images/{id}/runs` | Admin | 202; 409 when paused or a run is active |
-| `POST /images/{id}/runs/{runId}/retry` | Admin | retry from the failed stage (optional `step`); 409 unless the run is Failed |
+| `POST /images/{id}/runs/{runId}/retry` | Admin | retry from the failed stage (optional `step`); 409 unless the run is Failed or TestFailed. TestFailed retries from TestPush when `testFailed.pushedBack`, else Validate (no step); 409 once fixed forward or redone |
 | `POST /images/{id}/runs/{runId}/fixforward` | Admin | `{ forceReinstall? }`; queues a run with `fixForwardFrom`; 409 unless the run is TestFailed and not followed up |
 | `POST /images/{id}/runs/{runId}/redo` | Admin | queues a run with `redoFrom` (the snapshot is abandoned when it starts); same 409 rules |
 | `POST /images/{id}/runs/{runId}/approve` | Approver, Admin | optional `startTime`, `comment`; 409 "Already approved by X at HH:mm" |

@@ -268,8 +268,12 @@ Describe 'Run page' {
         $a = New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx 'Admin')
         $a | Should -Match 'The test pool failed validation'
         $a | Should -Match 'pushed back to GI-prev'
+        (Buttons $a) | Should -Contain 'Retry validation'
         (Buttons $a) | Should -Contain 'Fix forward from this snapshot'
         (Buttons $a) | Should -Contain 'Redo from production'
+        $a | Should -Match 'Validation runs again on the test pool'
+        $d.run.testFailed | Add-Member -NotePropertyName pushedBack -NotePropertyValue $true
+        (New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx 'Admin')) | Should -Match 'pushed to <span class="mono">GI-20261125-020000</span> again first'
         $a | Should -Match 'POST /api/images/[^/]+/runs/20261125-020000/fixforward'
         (Buttons (New-GIRunPage -Detail $d -Summary (Img) -Ctx (Ctx 'Viewer'))) | Should -Not -Contain 'Redo from production'
         $d.run.testFailed.resolution = [pscustomobject]@{ action = 'FixForward'; runId = '20261126-020000' }
