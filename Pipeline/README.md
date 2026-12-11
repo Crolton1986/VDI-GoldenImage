@@ -7,7 +7,7 @@ Runs the monthly golden image routine for Horizon instant-clone pools from a man
 Clone the repository and run the launcher from the Pipeline folder:
 
 ```powershell
-git clone --branch claude/practical-brown-xnoy5x https://github.com/Crolton1986/VDI-GoldenImage.git
+git clone https://github.com/Crolton1986/VDI-GoldenImage.git
 cd VDI-GoldenImage\Pipeline
 
 # Production: needs administrator rights, relaunches itself elevated if you aren't

@@ -104,6 +104,30 @@ The `Pipeline` folder uses these to run the whole monthly routine from a managem
 
 To get started, run `Pipeline\Start-GIPipeline.ps1` (or add `-LocalAdmin` to try it on a test machine) and follow the setup page.
 
+### Dashboard
+
+The pipeline comes with a web dashboard for watching runs, approving a new image and changing settings. The screenshots below are from a lab instance with sample data (the VM, pools and run history are made up).
+
+**Approval.** After the test pool passes validation, the run waits for a person. The approver sees the check results and the production pools that would be updated, picks a start time (it defaults to the next promotion window), and approves or rejects with a comment. The stage bar at the top shows where the run is, and every stage below it can be expanded for its log.
+
+![Run waiting for approval](Pipeline/docs/screenshots/run-approval.png)
+
+**Run history.** Each run, its stage, result and the snapshot it produced, with logs one click away.
+
+![Run history](Pipeline/docs/screenshots/run-history.png)
+
+**Settings per golden image.** Guest VM, pools, Windows Update, packages, validation, snapshot retention and the weekly schedule are set in the dashboard. Credentials go to the SecretManagement vault, not to the config file.
+
+![Image settings](Pipeline/docs/screenshots/image-settings.png)
+
+**Audit log.** Sign-ins, setting changes, run requests and approvals are recorded, filterable and exportable to CSV.
+
+![Audit log](Pipeline/docs/screenshots/audit-log.png)
+
+**First-run setup.** The launcher walks you through prerequisites, modules, the vault and scheduled tasks, with live progress.
+
+![Setup page during module install](Pipeline/docs/setup-installing.png)
+
 ## Configuration
 
 The script uses a default set of variables defined internally within the `$VAR` hash table. You can easily override these settings without modifying the main script file by using a configuration file. **This makes future updates of the script much easier**, as your custom settings remain preserved when you replace the main `.ps1` file with a newer version.
